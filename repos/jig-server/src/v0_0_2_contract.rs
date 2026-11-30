@@ -2144,6 +2144,39 @@ mod tests {
         .to_vec()
     }
 
+    /// Configured peers for `keys`, each at its own address.
+    fn listed(keys: &[&SigningKey]) -> Vec<FederationPeer> {
+        keys.iter()
+            .enumerate()
+            .map(|(i, key)| {
+                peer(
+                    &format!("ws://127.0.0.1:1/{i}"),
+                    did_of(key),
+                    OfferPolicy::Hold,
+                )
+            })
+            .collect()
+    }
+
+    /// A server that is not a configured peer holds no chain here: its offer
+    /// is refused `NOT_A_PEER` (rule 17), and its frames are dropped before
+    /// any work, so minted DIDs fill nothing.
+    #[tokio::test]
+    async fn a_chain_from_a_server_that_is_not_a_peer_is_dropped() {
+        let (stranger, next) = (
+            SigningKey::from_bytes(&[3; 32]),
+            SigningKey::from_bytes(&[4; 32]),
+        );
+        let state = state_with(vec![], &[]);
+        let contracts = Contracts::new(&state);
+        let chain = OwnerKeyLinks {
+            offer_id: [0; 32],
+            links: vec![public_link(&stranger, &next)],
+        };
+        send_key_links(&contracts, &stranger, &chain).unwrap();
+        assert!(contracts.pending_key_links.lock().unwrap().is_empty());
+    }
+
     /// Send `contracts` the owner's key-link chain for an offer, as `owner`.
     fn send_key_links(
         contracts: &Contracts,
@@ -2246,12 +2279,12 @@ mod tests {
     /// drops only its own, never another peer's chain for an offer to come.
     #[tokio::test]
     async fn one_peer_filling_its_held_chains_keeps_another_peers() {
-        let state = state_with(vec![], &[]);
-        let contracts = Contracts::new(&state);
         let (a, b) = (
             SigningKey::from_bytes(&[3; 32]),
             SigningKey::from_bytes(&[4; 32]),
         );
+        let state = state_with(listed(&[&a, &b]), &[]);
+        let contracts = Contracts::new(&state);
         let chain = |id: u8| OwnerKeyLinks {
             offer_id: [id; 32],
             links: vec![public_link(&a, &b)],
@@ -2273,18 +2306,24 @@ mod tests {
     /// drops the incoming chain, not one already held.
     #[tokio::test]
     async fn chains_from_many_dids_stay_within_the_total() {
-        let state = state_with(vec![], &[]);
-        let contracts = Contracts::new(&state);
         let first = SigningKey::from_bytes(&[3; 32]);
+        let others: Vec<SigningKey> = (0..(MAX_PENDING_KEY_LINKS_TOTAL + 8) as u32)
+            .map(|i| {
+                let mut seed = [9; 32];
+                seed[..4].copy_from_slice(&i.to_le_bytes());
+                SigningKey::from_bytes(&seed)
+            })
+            .collect();
+        let senders: Vec<&SigningKey> = std::iter::once(&first).chain(&others).collect();
+        let state = state_with(listed(&senders), &[]);
+        let contracts = Contracts::new(&state);
         let chain = OwnerKeyLinks {
             offer_id: [0; 32],
             links: vec![public_link(&first, &SigningKey::from_bytes(&[4; 32]))],
         };
         send_key_links(&contracts, &first, &chain).unwrap();
-        for i in 0..(MAX_PENDING_KEY_LINKS_TOTAL + 8) as u32 {
-            let mut seed = [9; 32];
-            seed[..4].copy_from_slice(&i.to_le_bytes());
-            send_key_links(&contracts, &SigningKey::from_bytes(&seed), &chain).unwrap();
+        for other in &others {
+            send_key_links(&contracts, other, &chain).unwrap();
         }
         let pending = contracts.pending_key_links.lock().unwrap();
         assert_eq!(pending.len(), MAX_PENDING_KEY_LINKS_TOTAL);
