@@ -59,11 +59,11 @@ Non-goals for v0.2:
 ## Encoding
 
 0. Every message this JEP defines and signs (`contract-offer`, `contract-accept`,
-   `contract-refuse`, `contract-end`, a custodian release policy and a key-package
-   request) is a `COSE_Sign1` over deterministic CBOR, exactly as JEP-0004 rule 0 states,
-   with `domain` `jig-contract-offer-v1`, `jig-contract-accept-v1`,
-   `jig-contract-refuse-v1`, `jig-contract-end-v1`, `jig-kp-release-policy-v1` and
-   `jig-kp-request-v1` respectively. Blocks (`channel-share`, `role-assign`,
+   `contract-refuse`, `contract-end`, a custodian release policy, a key-package request
+   and a decision on a held request) is a `COSE_Sign1` over deterministic CBOR, exactly
+   as JEP-0004 rule 0 states, with `domain` `jig-contract-offer-v1`,
+   `jig-contract-accept-v1`, `jig-contract-refuse-v1`, `jig-contract-end-v1`,
+   `jig-kp-release-policy-v1`, `jig-kp-request-v1` and `jig-kp-decision-v1` respectively. Blocks (`channel-share`, `role-assign`,
    `sequencer-set` and the rest) and the `ingest` record are signed as JEP-0002 defines.
 
 ## Roles and addressing
@@ -73,6 +73,12 @@ Non-goals for v0.2:
      because it can move (11a).
    - A slug is a display name, unique only per sequencer.
    - A server MUST key channels by `channel_id`, never by slug.
+   - *Non-normative.* A link to a channel is written
+     `jig:<channel_id>[?sequencer=<did>&slug=<slug>]`. The `channel_id` is in its one
+     canonical text spelling (base32 lowercase with the `b` prefix, as JEP-0004 rule 0
+     gives a CID in text), and the query values are percent-encoded. The query carries
+     hints only: a reader ignores keys it does not know, and never takes the channel from
+     a hint. The reference CLI accepts links of at most 512 bytes.
 2. The **owner** holds the channel's authoritative state, orders all blocks and validates
    all MLS commits.
 3. A **follower** is a server the channel has been shared with: it has accepted the
@@ -145,6 +151,51 @@ Non-goals for v0.2:
       is ordered in the `ingest` chain. From its `seq`, the owning server reads the old
       DID's roles and membership as the new DID's. The creator rule carries across the
       link. A link scoped to another channel, alias or contact moves nothing here.
+      - Its metadata is `{channel_id, link}`: `link` is the JEP-0012 link, base64
+        COSE_Sign. The kind name has no `opt-` prefix, so the block is critical (14c).
+      - The sequencer MUST refuse it unless:
+        - the link verifies under both its keys;
+        - its audience is `{kind: "channel", channel_id}` for this channel;
+        - its `new` DID is the block's author;
+        - its `old` DID holds membership or a role at the block's position;
+        - no earlier `key-link` in the chain leaves the same `old` DID (JEP-0012,
+          ordered logs);
+        - `new` holds no membership or role in the channel.
+      - From the block's `seq` on, `old` holds nothing in the channel, and `new` holds
+        what `old` held. A root owner (the creator or a co-owner) stays a root owner
+        under `new`.
+      - On an MLS channel the link moves the roster and the roles, not the leaf. It
+        carries no commit. The new DID then joins by its own external commit, which
+        the owner's gate admits because the roster lists it. The old DID's leaf is
+        removed by an ordinary member commit (the tidy-up `member-remove`: the old
+        DID is no longer a member). The new DID's client sends that commit right
+        after its join, before any application message, and any member's client
+        whose tree still holds the old leaf may send it. Whichever lands first
+        removes the leaf; the others are refused as stale. Until it is removed, the
+        old leaf can read every epoch it is still in. A member that has not yet seen
+        the link may still commit (an add, or the removal of someone else), and the
+        old leaf holds that epoch too. Clients that hold the link send nothing, and
+        commit only the new DID's join and the old leaf's removal, so the window ends
+        with the first such client to act.
+      - A client that has verified a `key-link` MUST NOT encrypt to a group whose
+        tree still holds the old DID's leaf, and MUST NOT commit anything to it but
+        the old leaf's removal, or, as the new DID, its own external join.
+      - The atomic form, one external commit by the new DID that also removes the
+        old leaf, is valid MLS: RFC 9420 leaves it to the application which
+        identities a joiner may remove. The openmls version we use can't build an
+        external commit that removes a leaf with a different key, so the old leaf is
+        removed by an ordinary member commit right after the join.
+      - A refusal is `KEY_LINK_REFUSED`.
+      - The sequencer MUST judge a block's rights and give it its `seq` as one step
+        with respect to the channel's `key-link`s. No link may land between the check
+        of a block signed by `old` and that block's `seq`.
+      - **Root owners, for every reader.** The channel's root owners are the creator
+        and the co-owners its `channel-create` lists, each carried along the
+        `key-link`s that follow it, in chain order. A link from a DID that is not a
+        root owner at that point moves no root, and a root owner linked away is no
+        longer one. Servers and clients MUST use this one reading wherever they ask
+        who is an owner, including who may sign a `sequencer-set` (11a). A client
+        keeps each `key-link` it verifies in the chain for this purpose.
 7c. `attested_suffixes` lists every name suffix the signing server attests, each once, as one
     of:
     - `{suffix, root: "config", authorities}`: `authorities` is the delegation's DIDs, in
@@ -160,6 +211,9 @@ Non-goals for v0.2:
    - `contract-accept {server, channel_id, offer_id, sequencer, manifest, attested_suffixes,
      bot_dids}`, where `server` is the signing server and `bot_dids` is empty except on a
      sequencer move (11a).
+     - A **move accept** (11a) names `server` itself as `sequencer`, and also carries
+       `policy_approvals`, a list of byte strings (11b). No other accept carries that
+       key, so an ordinary accept's bytes are what they were before moves existed.
      - `offer_id` names the exact offer accepted, under the follower's signature. An
        accept binds only the grant in that offer.
      - `manifest` names its current `server-manifest`.
@@ -198,6 +252,103 @@ Non-goals for v0.2:
 
 11a. The owner moves the sequencer with a `sequencer-set` block. In v0.2 only
      the `owner` role holds that right.
+     - **Metadata:** `{channel_id, sequencer, head: {seq, hash}, accept, reinstalls}`.
+       - `sequencer` is the new sequencer's DID in canonical form.
+       - `head` is the cited head: the `seq` of the last record the old sequencer
+         signed, and that record's hash as the next record's `prev` names it (64
+         lowercase hex digits).
+       - `accept` is the new sequencer's **move accept**, base64: a `contract-accept`
+         (8) for the offer of this channel it accepted as a follower, naming itself as
+         `sequencer`. It carries `bot_dids` and `policy_approvals` (11b), and travels
+         only inside this block, so a move needs nothing from the old sequencer.
+       - `reinstalls` holds one owner-signed bot reinstall per entry of the accept's
+         `bot_dids`, base64.
+       - The block carries no `mls_` key and is sent in clear on every suite, like
+         `channel-share`. The kind name has no `opt-` prefix, so the block is critical
+         (14c). Its `seen` (JEP-0002) MUST be the cited head's record.
+     - **Who checks what.** Every carrier and client MUST check, before acting on the
+       block:
+       - the author held the `owner` right at the block's position;
+       - the move accept verifies, is signed by `sequencer`, names `sequencer` as the
+         channel's sequencer, and is for this channel;
+       - the block's own record is signed by `sequencer`, with `seq` = `head.seq` + 1
+         and `prev` = `head.hash`.
+
+       Because `head` sits inside the owner's signature, the new sequencer cannot
+       choose where the move cuts the chain.
+     - **One slug per sequencer.** A slug names one channel per sequencer (1). A server
+       MUST NOT issue a move accept for a channel whose slug it already holds, including
+       an archived one; it refuses with `SLUG_TAKEN`. A follower that would hold two
+       channels of one slug under one sequencer stops the channel, with the evidence
+       kept. The owner renames the channel before moving it.
+     - **The expected sequencer.** A reader keeps, per channel, a schedule of who signs
+       each range of `seq`:
+       - from `seq` 0, the server the `channel-create` names, along its public key
+         links (JEP-0012);
+       - from the `seq` of each `sequencer-set` record on, the DID that block names.
+
+       A record MUST be signed by the sequencer of the range its `seq` falls in. Inside
+       one range, the JEP-0012 link order holds. A record with `seq` above a cited head,
+       signed by a DID of an earlier range, MUST be refused. This holds whatever key
+       links that DID serves later, so a later rotation of the old sequencer never
+       extends its range. Such a refusal is a break, kept as evidence. It is not a
+       signed proof against either server, since it is two keys' words. Backfill is
+       positional: a record at or below a cited head is checked against the range it
+       falls in, whenever it arrives.
+     - **Where the follower stands.** A follower may receive the `sequencer-set` from
+       the new sequencer before it holds any share with it, because the re-offer comes
+       after the move. It MUST take the set only from a configured peer, and only under
+       a live share with the sequencer the set moves from. It MUST charge the peer's
+       quota before it checks any signature.
+       - **Behind the cited head.** The follower keeps the set. It takes the records up
+         to the cited head from the new sequencer, which serves them, and checks each
+         against the range of the schedule it falls in: the old sequencer's, whoever
+         serves it. It lands the set once it holds the cited head exactly. A dead old
+         sequencer therefore cannot strand it.
+       - **Past the cited head.** The follower already holds records past the cited head,
+         signed by the old sequencer. Those records have applied their effects (members,
+         roles, the MLS group). A follower that holds records past the cited head MUST
+         stop the channel as for a fork, unless it can rebuild the carried state to the
+         cited head and set them aside. Records set aside are kept as evidence and never
+         delivered. Their writes are lost, as the bullets below say.
+       - Two valid `sequencer-set` blocks at one `seq` are the owner's own
+         contradiction: the channel stops at that `seq`, and both are kept.
+     - **Taking over.** Once the new sequencer has sequenced the block, it sequences the
+       channel. It sends each server that holds a live share (a `contract-accept` in the
+       chain without a later `contract-end`) a new `contract-offer` at the grant that
+       server had. Such a re-offer cites the channel's `sequencer-set`. A follower that
+       already carries the channel accepts it automatically when the new sequencer is a
+       configured peer and the grant is the same as before, or narrower. It holds a
+       wider grant for its operator (DJ 2026-11-26, revising the 2026-10-19 default).
+       An old sequencer that learns of the move refuses writes to the channel with
+       `SEQUENCER_MOVED`, naming the new sequencer.
+     - **Readers that predate the move.** A reader that does not implement
+       `sequencer-set` cannot verify the block's record, because a key it does not
+       expect signs it. The 14c stop therefore never reaches it. Servers say it for
+       14c instead, for every kind added since `v0.2.0`:
+       - A client MUST declare every block kind it implements: in its hello's
+         `capabilities.block_kinds` on a connection, and in the `jig-capabilities`
+         header on a request, which carries no hello. A welcome's `block_kinds` stays
+         the server's allow-list.
+       - Let a channel's **gate** for a client be the first block in its chain whose kind
+         is critical (14c), is not one of the kinds `v0.2.0` implements, and is not one
+         the client declares. A non-critical (`opt-`) kind never gates.
+       - A server serves the client the channel's records before the gate as usual. It
+         MUST NOT deliver the gate's record or any record after it. A history or records
+         read that reaches the gate is cut there. A read that starts at or past it, a
+         live subscription when the gate lands, and a subscription made once the gate is
+         in the chain are answered with `CHANNEL_NEEDS_UPGRADE`, naming the kind and the
+         gate's `seq`.
+       - A `v0.2.0` client declares no kinds, so it is served each channel up to its
+         first `sequencer-set`.
+       - A `v0.2.0` follower cannot accept the new sequencer's re-offer, because the
+         creation block names another server. It keeps the channel at the cited head
+         and shows nothing; the release notes say so (DJ 2026-11-26).
+       - A `v0.2.0` old sequencer never learns of the move, and goes on signing past
+         the cited head: the partitioned case below. A client SHOULD refuse to sign a
+         `sequencer-set` while the old sequencer is reachable and its welcome does not
+         list `sequencer-set`, unless its user states the old sequencer is unreachable
+         (DJ 2026-11-26).
      - *Note (D38):* a `v0.2.0` node does not implement this rule. It MUST fail closed on a
        channel whose chain holds a `sequencer-set`, rather than accept records from either
        sequencer. The expected-sequencer rule arrives in v0.2.x.
@@ -378,10 +529,46 @@ Non-goals for v0.2:
        defined (#449).
      - The requester MUST check that a released package verifies and is the DID's before
        it commits.
-21b. *v0.2 interim, until DIDs sign release policies:* a server's own configured policy
-     (`open`, within the limits of 21a, or `closed`) stands in for every DID's. Held
-     requests, approvals, the Welcome mailbox and one package per device are not yet
-     defined.
+21b. A **release policy** is a `COSE_Sign1` by `did` (rule 0, domain
+     `jig-kp-release-policy-v1`) over
+     `{domain, did, custodian, seq, issued_at, release_to, release_any}`:
+     - `custodian` is the server DID it is for;
+     - `seq` is an unsigned integer: a custodian keeps only the policy with the highest
+       `seq` it has seen for `(did, custodian)`;
+     - `release_to` is an array of the requester DIDs it releases to, each a canonical
+       did:jig key, at most 256, sorted by their deterministic encoding and without
+       repeats;
+     - `release_any` is a boolean: release to any requester. `release_to` MUST then be
+       empty.
+
+     A verifier MUST refuse any other form, so that each policy has one encoding. A
+     custodian MUST refuse a policy that names another custodian. A request from a
+     requester the policy releases to is released as 21a says. Any other request is held
+     (21c). A DID that has stored no policy with a custodian falls back to that server's
+     own configured policy: `open`, within the limits of 21a, or `closed`
+     (DJ 2026-11-26), so that DIDs whose clients predate policies keep the release they
+     had. Vectors are in `vectors/0005/kp-custody.json`.
+21c. **Held requests.** A custodian answers a request it holds with `409 HELD` and the
+     request's `request_id`: BLAKE3-256 over the request's deterministic payload. It is a
+     refusal, not a release, so a requester that does not know holds reports it as one.
+     - The DID reads its held requests with a read proof of its own (JEP-0002), addressed
+       to the custodian. Nobody else may read them: they say who is trying to add the
+       DID, and to which channel.
+     - The DID answers a held request with a **decision**: a `COSE_Sign1` by `did`
+       (rule 0, domain `jig-kp-decision-v1`) over
+       `{domain, did, custodian, request_id, approve, issued_at}`, where `approve` is a
+       boolean. A custodian MUST refuse a decision that names another custodian, or a
+       `request_id` that is not a request it holds for that same DID. A request is decided
+       once.
+     - An approval lets the requester's next request for the same DID and channel be
+       released as the policy would have released it, once, within 24 hours. The limits
+       of 21a still apply. No package is set aside, and nothing new is sent: the
+       requester asks again with a fresh signed request.
+     - A refusal is final for that request. The requester may still ask again; a new
+       request is held again.
+     - Every hold, decision and release is logged, as in 21a.
+
+     The Welcome mailbox and one package per device are not yet defined.
 
 ## Unchanged
 
@@ -431,13 +618,16 @@ Non-goals for v0.2:
   content, which stays MLS ciphertext. A share sent encrypted is refused, not carried
   unread (PV-05).
 
-- **Key-package custody** (21–21b). A custodian can withhold a DID's packages, and can
+- **Key-package custody** (21–21c). A custodian can withhold a DID's packages, and can
   log who asked for them; it cannot substitute one, since each is signed by the DID and
-  checked by the adder. Anyone it admits can ask, within its limits, so many identities
-  that each pass admission can draw a DID's ordinary stock down to its last-resort
-  package. The DID stays reachable, but adds that reuse the last-resort package share
-  its init key until the DID updates its leaf. Signed release policies (21b) are what
-  close this.
+  checked by the adder. Under a server's own `open` policy, anyone it admits can ask,
+  within its limits, so many identities that each pass admission can draw a DID's
+  ordinary stock down to its last-resort package. The DID stays reachable, but adds that
+  reuse the last-resort package share its init key until the DID updates its leaf. A
+  release policy the DID signed (21b) closes this: a requester it does not name is held
+  until the DID approves (21c), so only those the DID names, or approves, draw its stock.
+  A DID that stores no policy keeps the server's. The held list shows who is trying to
+  add the DID, so only the DID reads it.
 
 - **Unknown block kinds** (14c). A hostile owner can sequence a critical block of an
   invented kind to stop a channel at readers that do not implement it. That is no more
@@ -473,15 +663,29 @@ deterministic payload and its `COSE_Sign1`, in hex, under fixed test keys. The o
 `vectors/0005/kp-request.json`: a `jig-kp-request-v1` (21a) under fixed test keys, as its
 deterministic payload and its `COSE_Sign1`, in hex.
 
+`vectors/0005/kp-custody.json`: a `jig-kp-release-policy-v1` (21b) releasing to two
+requesters, the `request_id` of the request in `kp-request.json`, and a
+`jig-kp-decision-v1` (21c) approving that request, each as its deterministic payload and
+its `COSE_Sign1`, in hex, under fixed test keys. Under `refused`, the same policy and
+decision signed for another custodian: valid objects that the custodian above MUST refuse.
+
 `vectors/0005/unknown-kinds.json` (14c): manifests of kinds that no v0.2 build implements,
 each signed under a fixed test key. For each it gives whether the block is critical and
 whether the author's signature verifies. The cases are: no marker; the `opt-` prefix; the
 prefix with `mls_commit`; the prefix with only `mls_message` and `mls_epoch`; the prefix
 with an `mls_` key not yet named; and the prefix added after signing.
 
+`vectors/0005/sequencer-move.json` (7b, 11a): under fixed test keys, a `sequencer-set`'s
+metadata and its record's `seq`, `prev` and signer; the move accept it carries, with no bot
+and with one, as its deterministic payload and its `COSE_Sign1`, in hex; and a `key-link`'s
+metadata and author.
+
 To be added with F2:
 
-- a three-entry sequence chain;
+- a sequence chain across a `sequencer-set`: three records by the old sequencer, the set's
+  record by the new one, a record after it, and a record by the old sequencer past the
+  cited head, which is refused;
+- a hello that lists the block kinds its client implements (11a);
 - a `server-manifest` carrying peer policy.
 
 # Rejected Alternatives
