@@ -2653,6 +2653,70 @@ mod tests {
         }
     }
 
+    /// A head over the address rate, sent while a submit waits for its answer,
+    /// gets no reply of its own: the submit's answer is the next frame on the
+    /// socket, and nothing for the head follows it that a client could take
+    /// for an answer.
+    #[tokio::test]
+    async fn a_head_past_the_address_rate_leaves_a_pending_submit_its_own_answer() {
+        let mut config = jig_config::v0_0_2_server::JigServerConfig::default();
+        config.auth.rate_limit.per_ip_burst = 2;
+        config.auth.rate_limit.per_ip_per_second = 1;
+        let state = Arc::new(AppState::for_test_with_config(config).unwrap());
+        seed_channel(&state, "#hello");
+        let clock = crate::auth::rate::ManualClock::new();
+        state.auth.set_rate_clock(&clock);
+        let app = Router::new()
+            .route("/api/v1/ws", get(ws_handler))
+            .with_state(state)
+            .into_make_service_with_connect_info::<SocketAddr>();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/api/v1/ws", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut ws = established(&url).await;
+        let id = test_identity();
+        let block = build_text_render(&id, "#hello", "hi", test_hlc(&id));
+        let submit = Envelope::new(Frame::Submit {
+            bundle_b64: base64::engine::general_purpose::STANDARD.encode(block.canonical_bytes()),
+            sig_b64: base64::engine::general_purpose::STANDARD.encode(&block.sender_sig),
+        });
+        let head = Envelope::new(Frame::Head {
+            channel_id: jig_pipeline::ingest_record::label_cid("Create"),
+            record_b64: String::new(),
+        });
+        // The hello took one token and the submit takes the other; the head,
+        // sent before the submit is answered, is over the rate.
+        for frame in [&submit, &head] {
+            ws.send(TMessage::Text(serde_json::to_string(frame).unwrap().into()))
+                .await
+                .unwrap();
+        }
+        match next_frame(&mut ws).await.frame {
+            Frame::Ack { block_cid } => assert_eq!(block_cid, block.cid()),
+            other => panic!("expected the submit's Ack, got {other:?}"),
+        }
+        // The socket is read in order, so this is refused only once the head
+        // has been charged; it answers itself, not the head.
+        ws.send(TMessage::Text("not valid json".into()))
+            .await
+            .unwrap();
+        match next_frame(&mut ws).await.frame {
+            Frame::Error { code, .. } => assert_eq!(code, "RATE_LIMITED"),
+            other => panic!("expected RATE_LIMITED, got {other:?}"),
+        }
+        // After a refill, the next answer is to the next frame: nothing was
+        // sent for the head.
+        clock.advance(Duration::from_secs(1));
+        ws.send(TMessage::Text("not valid json".into()))
+            .await
+            .unwrap();
+        match next_frame(&mut ws).await.frame {
+            Frame::Error { code, .. } => assert_eq!(code, "BAD_JSON"),
+            other => panic!("expected BAD_JSON, got {other:?}"),
+        }
+    }
+
     /// A well-formed frame at a version or suite this server does not speak,
     /// sent before any hello, is refused with a code that says so and then
     /// closed as a protocol violation: never processed, never reported as
