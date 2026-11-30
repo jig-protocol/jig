@@ -250,6 +250,7 @@ pub fn classify_with_wait(
         IngestError::BadContractBlock { .. } => {
             (StatusCode::BAD_REQUEST, "BAD_CONTRACT_BLOCK", e.to_string())
         }
+        IngestError::BadSeen { .. } => (StatusCode::BAD_REQUEST, "BAD_SEEN", e.to_string()),
         // 409: well-formed, but it ends a membership that is not the
         // target's current one (JEP-0002 rule 11).
         IngestError::RemoveEndsStale { .. } => {
@@ -521,6 +522,9 @@ mod tests {
             IngestError::BadContractBlock {
                 kind: "channel-share".to_string(),
                 detail: "`to` is missing".to_string(),
+            },
+            IngestError::BadSeen {
+                detail: "seen is not base64".to_string(),
             },
             IngestError::RemoveEndsStale {
                 slug: "#room".to_string(),

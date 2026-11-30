@@ -29,7 +29,7 @@ use anyhow::{Context, Result};
 use base64::Engine as _;
 use jig_client::blocks::{
     BuiltBlock, build_channel_archive, build_channel_promote, build_member_add,
-    build_member_remove, build_with_metadata, ends, merge,
+    build_member_remove, build_with_metadata, ends, merge, seen,
 };
 use jig_core::tier::{JoinRole, Tier};
 use jig_core::{BlockKind, HlcTimestamp};
@@ -759,19 +759,22 @@ async fn remove_member(
                 |c| {
                     let mut extra = mls_fields(c);
                     merge(&mut extra, ends(since.as_deref()));
+                    // Read for each attempt: a retry after a stale epoch
+                    // carries the head this device holds by then.
+                    let seen_record = crate::cmd::secure::seen_for(&server, slug);
+                    merge(&mut extra, seen(seen_record.as_ref()));
                     build_member_remove(id, slug, did, extra, now(id))
                 },
             )
             .await
     } else {
+        let mut meta = ends(since.as_deref());
+        merge(
+            &mut meta,
+            seen(crate::cmd::secure::seen_for(secure.server(), slug).as_ref()),
+        );
         secure
-            .submit(&build_member_remove(
-                id,
-                slug,
-                did,
-                ends(since.as_deref()),
-                now(id),
-            ))
+            .submit(&build_member_remove(id, slug, did, meta, now(id)))
             .await
     }
 }
@@ -974,7 +977,14 @@ pub async fn leave(ctx: &CliContext, slug: String) -> Result<()> {
             id,
             &slug,
             &me,
-            ends(since.as_deref()),
+            {
+                let mut meta = ends(since.as_deref());
+                merge(
+                    &mut meta,
+                    seen(crate::cmd::secure::seen_for(secure.server(), &slug).as_ref()),
+                );
+                meta
+            },
             now(id),
         ))
         .await?;
