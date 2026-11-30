@@ -50,6 +50,10 @@ pub struct ErrorBody {
     /// the REST counterpart of the `Error` frame's `retry_after_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
+    /// The held request's id, on a custodian's `409 HELD` (JEP-0005 rule
+    /// 21c), lowercase hex: what its DID decides it by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id_hex: Option<String>,
 }
 
 pub(crate) fn err(
@@ -63,6 +67,7 @@ pub(crate) fn err(
             code: code.to_string(),
             message: msg.into(),
             retry_after_ms: None,
+            request_id_hex: None,
         }),
     )
 }
@@ -77,6 +82,7 @@ fn refusal_response(refusal: crate::v0_0_2_relay::Refusal) -> (StatusCode, Json<
             code: refusal.code,
             message: refusal.message,
             retry_after_ms: refusal.retry_after_ms,
+            request_id_hex: None,
         }),
     )
 }
@@ -421,6 +427,9 @@ pub struct MemberView {
     pub did: String,
     pub role: String,
     pub joined_at: i64,
+    /// The CID of the block that began this membership: what a
+    /// `member-remove` ending it names as `ends` (JEP-0002 rule 11).
+    pub since: String,
     /// The server that relayed this member's latest write here, if one did
     /// (JEP-0005 rule 15): a hint at where its client is, for pruning the
     /// members a follower took with it when its contract ended.
@@ -473,6 +482,7 @@ pub async fn list_members(
             did: m.member_did,
             role: m.role,
             joined_at: m.joined_at,
+            since: m.source_block_cid,
         })
         .collect();
     Ok(Json(MembersResponse {

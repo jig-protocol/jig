@@ -319,6 +319,10 @@ fn upgrade_stop(r: &rusqlite::Row<'_>) -> rusqlite::Result<UpgradeStop> {
 /// How a landing attempt ended, inside its transaction.
 enum Landing {
     Landed,
+    /// Landed, and the block's `seen` shows the owner signed two histories:
+    /// that evidence was kept in the same transaction, which stops the
+    /// channel. The `seq` of the `seen`.
+    LandedForked(u64),
     Duplicate,
     Gap(Option<u64>),
     Fork,
@@ -331,6 +335,39 @@ enum Landing {
 }
 
 impl SqliteStore {
+    /// Whether `record_bytes` is, byte for byte, the record held at its `seq`
+    /// of its channel, for the block held with signature `sig`, in a channel
+    /// neither stopped by a fork nor waiting on an upgrade. Those are the
+    /// conditions under which [`ingest_sequenced`] would end in `Duplicate`,
+    /// so it can answer that before checking any signature: both were
+    /// checked when the block and its record were kept, and the block's CID
+    /// covers its bytes. Anything else, a fork's record included, takes the
+    /// full path.
+    fn holds_exactly(
+        &self,
+        record: &IngestRecord,
+        record_bytes: &[u8],
+        sig: &[u8],
+    ) -> crate::persist::Result<bool> {
+        let conn = self.conn.lock().expect("poisoned");
+        Ok(conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM chain_records r JOIN blocks b ON b.cid = r.block_cid
+                 WHERE r.channel_id = ?1 AND r.seq = ?2 AND r.block_cid = ?3
+                   AND r.record = ?4 AND b.sender_sig = ?5)
+             AND NOT EXISTS(SELECT 1 FROM chain_evidence WHERE channel_id = ?1)
+             AND NOT EXISTS(SELECT 1 FROM carried_upgrades WHERE channel_id = ?1)",
+            params![
+                record.channel_id,
+                record.seq as i64,
+                record.block_cid,
+                record_bytes,
+                sig
+            ],
+            |r| r.get(0),
+        )?)
+    }
+
     /// The chain evidence kept for `channel_id`: none, or the one fork that
     /// stopped it.
     pub fn chain_evidence(&self, channel_id: &str) -> crate::persist::Result<Vec<ChainEvidence>> {
@@ -465,12 +502,19 @@ impl SqliteStore {
     /// With `needs_upgrade`, the block is critical and of that kind, which
     /// this build does not implement: where it would land, the channel is
     /// stopped there instead, and the block is not stored.
+    ///
+    /// `seen` is the block's `seen` (JEP-0002 rule 10), verified already as
+    /// the owner's record of the channel. It is compared with the chain in
+    /// the same transaction the block lands in, and a contradiction is kept
+    /// with it: a landed block whose `seen` went unchecked would come again
+    /// as a duplicate, and never be checked.
     fn land_carried(
         &self,
         block: &StoredBlock,
         record: &IngestRecord,
         record_bytes: &[u8],
         needs_upgrade: Option<&str>,
+        seen: Option<&IngestRecord>,
         effect: impl FnOnce(&rusqlite::Connection) -> anyhow::Result<()>,
     ) -> crate::persist::Result<Landing> {
         let mut conn = self.conn.lock().expect("poisoned");
@@ -639,9 +683,39 @@ impl SqliteStore {
             "DELETE FROM carried_stalls WHERE channel_id = ?1",
             [channel_id],
         )?;
+        let forked = match seen {
+            Some(seen) => seen_fork(&tx, record, seen)?,
+            None => None,
+        };
+        if let Some(SeenFork { at, held, offered }) = &forked {
+            tx.execute(
+                "INSERT OR IGNORE INTO chain_evidence (channel_id, seq, held, offered, found_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    channel_id,
+                    *at as i64,
+                    held,
+                    offered,
+                    chrono::Utc::now().timestamp()
+                ],
+            )?;
+        }
         tx.commit()?;
-        Ok(Landing::Landed)
+        Ok(forked.map_or(Landing::Landed, |f| Landing::LandedForked(f.at)))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Signature checks [`ingest_sequenced`] made on this thread, for the
+    /// tests of its check order.
+    static SIGNATURE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count one signature check, in tests.
+fn note_signature_check() {
+    #[cfg(test)]
+    SIGNATURE_CHECKS.with(|n| n.set(n.get() + 1));
 }
 
 /// Take one block of a channel `sequencer` owns, with its record as the owner
@@ -672,9 +746,10 @@ pub async fn ingest_sequenced(
     }
     let (manifest, kind) = carried_manifest(bundle.manifest_bytes)?;
     crate::ingest::check_manifest_dids(&manifest)?;
-    let sender =
-        crate::ingest::verify_sig(bundle.manifest_bytes, bundle.code_bytes, &manifest, &sig)?;
 
+    // Cheap checks first, signatures last (F2 Task 10): a block for a channel
+    // this server does not carry from `sequencer`, or one it holds already,
+    // costs no signature check.
     let record = IngestRecord::decode(record_bytes)?;
     // The stored form exactly, as the owner stores it: nothing rides along
     // outside the signed fields, and what a client is sent is what was signed.
@@ -749,7 +824,19 @@ pub async fn ingest_sequenced(
             sequencer: sequencer.to_string(),
         });
     }
+    // The same block under the same record again: what landing it would
+    // answer, without its signatures checked a second time.
+    if ctx.store.holds_exactly(&record, record_bytes, &sig)? {
+        return Ok(Followed::Duplicate {
+            block_cid,
+            seq: record.seq,
+        });
+    }
+    note_signature_check();
+    let sender =
+        crate::ingest::verify_sig(bundle.manifest_bytes, bundle.code_bytes, &manifest, &sig)?;
     // Rule 12: the owner's signature, exactly, and nothing of this server's.
+    note_signature_check();
     record.verify(sequencer)?;
     // A channel stopped for an upgrade takes nothing more: not a gap to fill.
     if let Some(stop) = ctx.store.carried_upgrade(&channel_id)? {
@@ -801,6 +888,10 @@ pub async fn ingest_sequenced(
         federated_from: Some(sequencer.to_string()),
     };
     let seq = record.seq;
+    // The block's `seen` (JEP-0002 rule 10), when it is the owner's record of
+    // this channel: its signature is checked here, before the store's lock,
+    // and it is compared with the chain as the block lands.
+    let seen = seen_of(&manifest, &record, sequencer);
     let effect = |conn: &rusqlite::Connection| {
         // A kind this build does not implement has no effect it could apply.
         if kind.known().is_some() {
@@ -814,10 +905,14 @@ pub async fn ingest_sequenced(
         }
         advance_mirror(conn, &channel_id, mls)
     };
-    match ctx
-        .store
-        .land_carried(&stored, &record, record_bytes, needs_upgrade, effect)?
-    {
+    let forked_at = match ctx.store.land_carried(
+        &stored,
+        &record,
+        record_bytes,
+        needs_upgrade,
+        seen.as_ref(),
+        effect,
+    )? {
         Landing::Duplicate => return Ok(Followed::Duplicate { block_cid, seq }),
         Landing::Gap(head) => {
             return Err(FollowError::Gap {
@@ -862,8 +957,9 @@ pub async fn ingest_sequenced(
             });
         }
         Landing::EffectFailed(e) => return Err(FollowError::Other(e)),
-        Landing::Landed => {}
-    }
+        Landing::Landed => None,
+        Landing::LandedForked(at) => Some(at),
+    };
     // A removed member still receives its own removal, as from the owner
     // (`ingest`): on an MLS channel it carries the commit that tells its
     // client the group is gone.
@@ -872,7 +968,82 @@ pub async fn ingest_sequenced(
         .flatten()
         .map(crate::effect::canonical_did_string);
     deliver(ctx, &stored, &channel_id, removed).await;
+    // The block's `seen` showed the owner signed two histories: the evidence
+    // was kept as it landed, and stops the channel, as a fork in the stream
+    // does. The block itself is the owner's, and was delivered: its readers
+    // check the same `seen` themselves.
+    if let Some(at) = forked_at {
+        tracing::warn!(
+            channel_id,
+            seq,
+            seen = at,
+            sequencer,
+            "a block's seen shows the owner's chain forked; the channel is stopped"
+        );
+        return Err(FollowError::Fork { channel_id, seq });
+    }
     Ok(Followed::Landed { block_cid, seq })
+}
+
+/// Two records a carried block's `seen` shows the owner signed as two
+/// histories, in their stored form, for the channel's evidence.
+struct SeenFork {
+    /// The `seq` of the `seen`.
+    at: u64,
+    held: Vec<u8>,
+    offered: Vec<u8>,
+}
+
+/// A carried block's `seen`, when it is `sequencer`'s record of the block's
+/// channel. One that is not is its author's word, and shows nothing.
+fn seen_of(
+    manifest: &jig_core::BlockManifest,
+    record: &IngestRecord,
+    sequencer: &str,
+) -> Option<IngestRecord> {
+    let Some(Ok(seen)) = crate::ingest_record::read_seen(manifest) else {
+        return None;
+    };
+    (seen.channel_id == record.channel_id && seen.verify(sequencer).is_ok()).then_some(seen)
+}
+
+/// What `seen`, the owner's record, shows against the chain held on `conn`
+/// once `record` has landed: every record before it is held, since records
+/// land in order. `None` when it agrees, or names a `seq` not held.
+///
+/// - `seen` at or after the block's own record: the owner placed the block
+///   before a record its author had already verified. `held` is the block's
+///   record, `offered` the `seen`.
+/// - `seen` before it, other than the record held at that `seq`: two records
+///   the owner signed for one `seq`.
+fn seen_fork(
+    conn: &rusqlite::Connection,
+    record: &IngestRecord,
+    seen: &IngestRecord,
+) -> crate::persist::Result<Option<SeenFork>> {
+    if seen.seq >= record.seq {
+        return Ok(Some(SeenFork {
+            at: seen.seq,
+            held: record.encode(),
+            offered: seen.encode(),
+        }));
+    }
+    let held: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT record FROM chain_records WHERE channel_id = ?1 AND seq = ?2",
+            params![record.channel_id, seen.seq as i64],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(held) = held else {
+        return Ok(None);
+    };
+    let same = IngestRecord::decode(&held).is_ok_and(|h| h.cose == seen.cose);
+    Ok((!same).then(|| SeenFork {
+        at: seen.seq,
+        held,
+        offered: seen.encode(),
+    }))
 }
 
 /// Read a carried block's manifest: of a kind this build implements, or, as
@@ -1099,6 +1270,7 @@ mod tests {
             server_url: "ws://127.0.0.1:7117".to_string(),
             naively_allow_unknown_handles_fallback: false,
             executor: Some(crate::executor::BlockExecutor::shared()),
+            require_remove_ends: false,
         }
     }
 
@@ -1144,7 +1316,10 @@ mod tests {
             });
         }
         manifest.hlc_ts = Some(jig_core::HlcTimestamp {
-            wall_ms: rand::random::<u32>() as u64,
+            // The author's clock now, plus a random offset inside the
+            // future-skew bound, so equal payloads are distinct blocks.
+            wall_ms: chrono::Utc::now().timestamp_millis() as u64
+                + u64::from(rand::random::<u16>()),
             logical: 0,
             server_did: Did::from_str_unchecked("did:jig:client"),
         });
@@ -1702,6 +1877,78 @@ mod tests {
         ));
     }
 
+    /// JEP-0002 rule 10 (F2 Task 5): a carried block's `seen` is held to the
+    /// chain the follower holds. One that agrees lands. One that names
+    /// another record at a held `seq`, or that the block was placed at or
+    /// before, is the owner signing two histories: kept as the channel's
+    /// evidence, which stops it. One that is not the owner's record proves
+    /// nothing.
+    #[tokio::test]
+    async fn a_carried_blocks_seen_is_held_to_the_followers_chain() {
+        let posted = |seen: &IngestRecord, body: &str| {
+            serde_json::json!({
+                "channel_id": "",
+                "body": body,
+                crate::ingest_record::SEEN_KEY: crate::ingest_record::seen_value(seen).unwrap(),
+            })
+        };
+        let record_of = |sent: &Sent| IngestRecord::decode(&sent.record).unwrap();
+        let sign = |owner: &Owner, key: &SigningKey, seq: u64, block: &str| {
+            crate::ingest_record::RecordSigner {
+                channel_id: owner.channel.clone(),
+                key,
+                ingest_wall_ms: 1,
+                ingest_logical: 0,
+            }
+            .sign(seq, &crate::ingest_record::label_cid(block), [3; 32])
+            .unwrap()
+        };
+        for case in ["agrees", "forged", "forked", "reordered"] {
+            let mut owner = Owner::new().await;
+            let follower = owner.follower();
+            let create = record_of(&owner.sent[0]);
+            let seen = match case {
+                "agrees" => create.clone(),
+                "forged" => sign(&owner, &SigningKey::from_bytes(&rand::random()), 0, "x"),
+                "forked" => sign(&owner, &owner.ctx.server_key.clone(), 0, "other"),
+                _ => sign(&owner, &owner.ctx.server_key.clone(), 5, "later"),
+            };
+            let mut meta = posted(&seen, case);
+            meta["channel_id"] = serde_json::json!(owner.channel);
+            owner.post(BlockKind::TextRender, meta).await;
+            take(&follower, &owner, &owner.sent[0]).await.unwrap();
+            let got = take(&follower, &owner, &owner.sent[1]).await;
+            let evidence = follower.store.chain_evidence(&owner.channel).unwrap();
+            match case {
+                "agrees" | "forged" => {
+                    assert!(
+                        matches!(got, Ok(Followed::Landed { seq: 1, .. })),
+                        "{case}: {got:?}"
+                    );
+                    assert!(evidence.is_empty(), "{case}");
+                }
+                _ => {
+                    assert!(
+                        matches!(got, Err(FollowError::Fork { seq: 1, .. })),
+                        "{case}: {got:?}"
+                    );
+                    assert_eq!(evidence.len(), 1, "{case}");
+                    assert_eq!(IngestRecord::decode(&evidence[0].offered).unwrap(), seen);
+                    // The evidence landed with the block: the same block
+                    // again is the stopped channel's, never a duplicate that
+                    // skips its `seen`.
+                    assert!(
+                        matches!(
+                            take(&follower, &owner, &owner.sent[1]).await,
+                            Err(FollowError::Stopped { .. })
+                        ),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_fork_is_kept_as_evidence_and_stops_the_channel() {
         let mut owner = Owner::new().await;
@@ -1979,12 +2226,17 @@ mod tests {
             code_bytes: &sent.parts.1,
             resources: vec![],
         };
+        // Under a record the owner signed for the renamed block, so that
+        // only the author's signature is wrong.
+        let renamed = (manifest.clone(), sent.parts.1.clone(), sent.parts.2.clone());
+        let prev = IngestRecord::decode(&owner.sent[0].record).unwrap().hash();
+        let record = owner.sign_at(&renamed, 1, prev);
         assert!(matches!(
             ingest_sequenced(
                 &follower,
                 unknown,
                 sent.parts.2.clone(),
-                &sent.record,
+                &record,
                 &owner.did()
             )
             .await,
@@ -2057,6 +2309,123 @@ mod tests {
         assert!(matches!(
             take(&follower, &owner, &owner.sent[2]).await,
             Err(FollowError::NoShare { .. })
+        ));
+    }
+
+    fn signature_checks() -> usize {
+        SIGNATURE_CHECKS.with(|n| n.get())
+    }
+
+    /// F2 Task 10: what a flood of oversize, unshared and duplicate entries
+    /// costs is no signature check, and each is answered as it was before the
+    /// checks were reordered.
+    #[tokio::test]
+    async fn cheap_checks_come_before_any_signature() {
+        let mut owner = Owner::new().await;
+        owner.text("one").await;
+        let follower = owner.follower();
+        for sent in &owner.sent {
+            take(&follower, &owner, sent).await.unwrap();
+        }
+        let landed = signature_checks();
+        assert_eq!(landed, 2 * owner.sent.len(), "author and record, per block");
+
+        // Oversize: refused by its length alone.
+        let sent = &owner.sent[1];
+        let max = jig_core::bundle::MAX_BUNDLE_BYTES;
+        let code = code_for(&sent.parts.0, max + 1);
+        for _ in 0..10 {
+            let oversize = BlockBundle {
+                manifest_bytes: &sent.parts.0,
+                code_bytes: &code,
+                resources: vec![],
+            };
+            assert!(matches!(
+                ingest_sequenced(
+                    &follower,
+                    oversize,
+                    sent.parts.2.clone(),
+                    &sent.record,
+                    &owner.did()
+                )
+                .await,
+                Err(FollowError::Block(IngestError::BundleTooLarge { .. }))
+            ));
+        }
+
+        // Unshared: refused as before, whether or not its author's signature
+        // is good.
+        let stranger = ctx();
+        let mut bad_sig = owner.sent[0].parts.clone();
+        bad_sig.2 = vec![0; 64];
+        let forged = Sent {
+            parts: bad_sig,
+            record: owner.sent[0].record.clone(),
+        };
+        for _ in 0..10 {
+            for sent in [&owner.sent[0], &forged] {
+                assert!(matches!(
+                    take(&stranger, &owner, sent).await,
+                    Err(FollowError::NoShare { .. })
+                ));
+            }
+        }
+
+        // Duplicates: the answer landing them again would give.
+        for _ in 0..10 {
+            for (seq, sent) in owner.sent.iter().enumerate() {
+                let cid = bundle(&sent.parts).block_cid().unwrap().to_string();
+                assert_eq!(
+                    take(&follower, &owner, sent).await.unwrap(),
+                    Followed::Duplicate {
+                        block_cid: cid,
+                        seq: seq as u64
+                    }
+                );
+            }
+        }
+        assert_eq!(
+            signature_checks(),
+            landed,
+            "the flood cost no signature check"
+        );
+
+        // A copy of a held block with another signature is not a duplicate:
+        // it takes the full path and is refused for its signature.
+        let resigned = Sent {
+            parts: forged.parts.clone(),
+            record: owner.sent[0].record.clone(),
+        };
+        assert!(matches!(
+            take(&follower, &owner, &resigned).await,
+            Err(FollowError::Block(IngestError::InvalidSignature))
+        ));
+        assert_eq!(signature_checks(), landed + 1);
+    }
+
+    /// A duplicate in a channel a fork stopped is answered as landing it
+    /// would answer: `Stopped`, not `Duplicate`.
+    #[tokio::test]
+    async fn a_duplicate_in_a_stopped_channel_is_answered_stopped() {
+        let mut owner = Owner::new().await;
+        owner.text("one").await;
+        let follower = owner.follower();
+        for sent in &owner.sent {
+            take(&follower, &owner, sent).await.unwrap();
+        }
+        let other = owner.text_parts("forked");
+        let prev = IngestRecord::decode(&owner.sent[0].record).unwrap().hash();
+        let fork = Sent {
+            record: owner.sign_at(&other, 1, prev),
+            parts: other,
+        };
+        assert!(matches!(
+            take(&follower, &owner, &fork).await,
+            Err(FollowError::Fork { .. })
+        ));
+        assert!(matches!(
+            take(&follower, &owner, &owner.sent[1]).await,
+            Err(FollowError::Stopped { .. })
         ));
     }
 
