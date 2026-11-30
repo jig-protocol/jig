@@ -122,11 +122,23 @@ impl SqliteStore {
             Err(e) => return Ok(HeadCheck::Malformed(e.to_string())),
         };
         let sent = STANDARD.encode(envelope);
+        // The chain's end, read before the record at the head's seq: a chain
+        // only grows, so a record that lands at that seq after this read is
+        // either found below or caught when the head is kept, which reads the
+        // chain again under the lock records land under. Read after, it could
+        // land between the two and leave the head unchecked.
+        let ours = self.latest_ingest_record(channel_id)?;
         // Cheap first: the bytes against what is held, no signature checked.
         let held = self
             .list_ingest_records_by_id(channel_id, head.seq, 1)?
             .into_iter()
             .find(|r| r.seq == head.seq);
+        #[cfg(test)]
+        tests::AFTER_HELD_READ.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook(self);
+            }
+        });
         // The kept head again is nothing new only while no other record is
         // held at its `seq`: once the chain lands one there, it is compared.
         let duplicate = match &held {
@@ -153,7 +165,6 @@ impl SqliteStore {
                 first,
             });
         }
-        let ours = self.latest_ingest_record(channel_id)?;
         if ours.is_some_and(|h| h.seq >= head.seq) {
             return Ok(HeadCheck::Unchecked);
         }
@@ -304,6 +315,16 @@ mod tests {
     use crate::ingest_record::{GENESIS_PREV, RecordSigner, label_cid};
     use crate::persist::{ChannelTiering, StoredChannel};
     use jig_core::crypto::ed25519::generate_signing_key;
+
+    /// A write run inside [`SqliteStore::check_head`].
+    type Hook = Box<dyn FnOnce(&SqliteStore)>;
+
+    thread_local! {
+        /// Run once inside [`SqliteStore::check_head`], right after it reads
+        /// the record at the head's seq: a write that lands in between.
+        pub(super) static AFTER_HELD_READ: std::cell::RefCell<Option<Hook>> =
+            const { std::cell::RefCell::new(None) };
+    }
 
     fn did(key: &ed25519_dalek::SigningKey) -> String {
         jig_core::Did::from_ed25519_pubkey(key.verifying_key().as_bytes()).to_did_jig_string()
@@ -505,6 +526,49 @@ mod tests {
             Kept::Landed(landed.encode())
         );
         assert_eq!(store.kept_head(&channel).unwrap(), None, "not kept");
+    }
+
+    /// A record that lands at the head's seq after `check_head` found none
+    /// there is compared with the head, not taken as the chain having moved
+    /// past it unchecked.
+    #[test]
+    fn a_record_landed_after_the_held_read_is_compared_not_left_unchecked() {
+        let owner = generate_signing_key();
+        let (store, held) = follower(&owner);
+        let channel = label_cid("Create");
+        let head = sign_at(&owner, 2, "b2", held[1].hash());
+        let landed = sign_at(&owner, 2, "b2Other", held[1].hash());
+        let row = landed.clone();
+        AFTER_HELD_READ.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |store: &SqliteStore| {
+                let conn = store.conn.lock().unwrap();
+                conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+                conn.execute(
+                    "INSERT INTO carried_records (block_cid, channel_id, seq, record)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![row.block_cid, row.channel_id, row.seq as i64, row.encode()],
+                )
+                .unwrap();
+            }));
+        });
+        let check = store
+            .check_head(&channel, &head.cose_bytes().unwrap())
+            .unwrap();
+        assert!(
+            matches!(
+                check,
+                HeadCheck::Fork {
+                    seq: 2,
+                    first: true,
+                    ..
+                }
+            ),
+            "{check:?}"
+        );
+        let evidence = store.chain_evidence(&channel).unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(IngestRecord::decode(&evidence[0].held).unwrap(), landed);
+        assert_eq!(IngestRecord::decode(&evidence[0].offered).unwrap(), head);
     }
 
     #[test]
