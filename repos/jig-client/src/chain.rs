@@ -1831,6 +1831,50 @@ mod tests {
         }
     }
 
+    /// A key link delivered unsigned right after a live gap is unread too:
+    /// filling the gap below it does not make it read.
+    #[test]
+    fn an_unsigned_key_link_past_a_live_gap_stays_unread_when_the_gap_fills() {
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let (owner, rotated, new) = (
+            generate_signing_key(),
+            generate_signing_key(),
+            generate_signing_key(),
+        );
+        let mut server = Seq::new();
+        let old = server.did();
+        let create = server.push("bafyCreate", 10);
+        let (b1_bundle, b1_sig, b1_cid) = text_block("b1");
+        let b1 = server.push_cid(&b1_cid, 20);
+        let (link_bundle, _, link_cid, _) = key_link_block(&owner, &rotated);
+        let linked = server.push_cid(&link_cid, 25);
+        let (bundle, sig) = move_block(&server, &new, &owner);
+        server.key = new.clone();
+        let set = server.push("set", 30);
+        let mut chain =
+            ChannelChain::new(&label_cid("bafyCreate"), &old, None).with_owners(vec![did(&owner)]);
+        assert_eq!(chain.accept_live(&create, None), Ok(Step::Next));
+        assert_eq!(
+            chain.accept_block_live(&linked, Some(&link_cid), &link_bundle, None),
+            Ok(Step::Gap { from: 1, to: 2 })
+        );
+        assert_eq!(
+            chain.accept_block(&b1, None, &b1_bundle, Some(&b1_sig)),
+            Ok(Step::Behind)
+        );
+        assert_eq!(
+            chain.accept_block_live(&set, None, &bundle, Some(&sig)),
+            Err(ChainBreak::MoveUnverified {
+                seq: set.seq,
+                from: linked.seq,
+                to: set.seq
+            })
+        );
+        assert!(chain.moves().is_empty());
+    }
+
     /// Owner history a chain lost stays lost as the head moves on, and
     /// across a head saved and picked up again: no move after it is taken.
     #[test]
