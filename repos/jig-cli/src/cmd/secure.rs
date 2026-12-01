@@ -2768,11 +2768,25 @@ impl Secure {
         let linked = self.session.linked_from(&self.server, &key)?;
         if linked.as_deref() == Some(did) {
             // A group from a join whose answer never came is not proof of
-            // being in: settled first, it is kept or dropped.
-            if self.session.join_unconfirmed(&self.server, &key)?.is_some() {
-                self.reconcile_join(slug).await?;
-            }
-            if !self.session.has_group(&self.server, &key)? {
+            // being in: settled first, it is kept or dropped. Settled and
+            // read under the channel's commit lock, so no other process
+            // prepares a join in between whose group would read as this
+            // one's.
+            //
+            // Lock order: the commit lock ([`Self::hold`]) is taken here
+            // once, and let go before `rejoin` and `tidy_out` (through
+            // `commit`) take it themselves. Nothing under it takes it again:
+            // `reconcile_join` syncs and reads the session, whose own store
+            // lock is another file. `rejoin` calls `reconcile_join` under the
+            // lock it holds, so `reconcile_join` must never take it.
+            let in_group = {
+                let _held = self.hold(slug).await?;
+                if self.session.join_unconfirmed(&self.server, &key)?.is_some() {
+                    self.reconcile_join(slug).await?;
+                }
+                self.session.has_group(&self.server, &key)?
+            };
+            if !in_group {
                 self.rejoin(slug).await?;
             }
         }
@@ -2841,6 +2855,8 @@ impl Secure {
     /// landed: its echo in history means it did, and its group is kept; a
     /// sync that reads to the head without it means it did not, and the
     /// group is dropped. Without such a sync, the join stays unconfirmed.
+    /// Called with the channel's commit lock held ([`Self::tidy`],
+    /// [`Self::rejoin`]); never takes it.
     async fn reconcile_join(&self, slug: &str) -> Result<bool> {
         let key = self.key(slug);
         let Some(cid) = self.session.join_unconfirmed(&self.server, &key)? else {
