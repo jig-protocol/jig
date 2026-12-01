@@ -3112,6 +3112,118 @@ mod tests {
         );
     }
 
+    /// A follower that was away while a channel it carries moved gets the
+    /// new sequencer's re-offer before the move (JEP-0005 rule 11a): it holds
+    /// the re-offer rather than refusing it, and accepts it once the move
+    /// lands.
+    #[tokio::test]
+    async fn a_reoffer_held_until_its_move_lands_is_then_accepted() {
+        let (old, new) = (
+            SigningKey::from_bytes(&[3; 32]),
+            SigningKey::from_bytes(&[6; 32]),
+        );
+        let state = state_with(
+            vec![peer("ws://127.0.0.1:1", did_of(&new), OfferPolicy::Hold)],
+            &[],
+        );
+        crate::v0_0_2_manifest_log::publish(&Arc::new(state.clone()))
+            .await
+            .unwrap();
+        let contracts = Contracts::new(&state);
+        let store = &state.ingest_ctx.store;
+        let created = creation(&old, serde_json::json!({}));
+        let channel = created.1.to_string();
+        let offer_with = |key: &SigningKey, grant: Grant| {
+            ContractOffer::sign(
+                key,
+                &state.server_did.to_did_jig_string(),
+                created.1,
+                grant,
+                created.0.clone(),
+                b"head".to_vec(),
+                ManifestRef {
+                    cid: created.1,
+                    seq: 0,
+                },
+                vec![],
+            )
+        };
+        // The channel this server carries for the old sequencer, and its share.
+        store
+            .upsert_channel(&StoredChannel {
+                id: channel.clone(),
+                slug: "#theirs".to_string(),
+                visibility: "open".to_string(),
+                created_at: 0,
+                owner_did: did_of(&old),
+                suite: jig_core::EncryptionSuite::Unencrypted.as_str().to_string(),
+                sequencer_did: did_of(&old),
+                co_owners: vec![],
+                tiering: jig_pipeline::persist::ChannelTiering::current(
+                    "open",
+                    jig_core::EncryptionSuite::Unencrypted.as_str(),
+                ),
+            })
+            .unwrap();
+        let held = offer_with(&old, Grant::Write);
+        store
+            .put_contract_offer(&StoredOffer {
+                offer_id: held.offer_id,
+                channel_id: channel.clone(),
+                side: Side::Follower,
+                peer_did: did_of(&old),
+                grant: Grant::Write,
+                state: OfferState::Accepted,
+                offer: held.envelope.clone(),
+                answer: None,
+                share_cid: None,
+            })
+            .unwrap();
+
+        // The re-offer, before the move: held, unanswered.
+        let reoffer = offer_with(&new, Grant::Write);
+        let (out, _rx) = PeerSender::new(Did::from_ed25519_pubkey(new.verifying_key().as_bytes()));
+        contracts.on_offer(reoffer.clone(), None, &out).unwrap();
+        let kept = store
+            .get_contract_offer(&reoffer.offer_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (kept.state, kept.answer.is_some()),
+            (OfferState::Held, false)
+        );
+        contracts.rejudge_reoffers();
+        let kept = store
+            .get_contract_offer(&reoffer.offer_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.state, OfferState::Held, "still held without the move");
+
+        // The move lands: the held re-offer is accepted.
+        store
+            .record_move_for_tests(
+                &channel,
+                &jig_pipeline::follow::ChannelMove {
+                    seq: 4,
+                    sequencer: did_of(&new),
+                    previous: did_of(&old),
+                    block_cid: "bafkmove".to_string(),
+                },
+            )
+            .unwrap();
+        contracts.rejudge_reoffers();
+        let kept = store
+            .get_contract_offer(&reoffer.offer_id)
+            .unwrap()
+            .unwrap();
+        assert_ne!(kept.state, OfferState::Held, "{:?}", kept.state);
+        assert!(
+            matches!(kept.state, OfferState::Accepting | OfferState::Accepted),
+            "{:?}",
+            kept.state
+        );
+    }
+
     /// The re-offers still to make after a restart come from the moves to
     /// this server. If the moves do not read, the set stays unfilled and the
     /// next tick reads them again, rather than dropping the channel.
