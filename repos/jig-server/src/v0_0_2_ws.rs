@@ -1101,6 +1101,12 @@ async fn handle_client_frame(
             // through fanout's per-delivery check, so the read check runs
             // again here: a membership removed since the one above is not
             // read past.
+            #[cfg(test)]
+            tests::AFTER_REGISTER.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook(state);
+                }
+            });
             if session.heads && still_reads(state, &who, &sub_key) {
                 for record_b64 in
                     crate::v0_0_2_heads::for_subscriber(&state.ingest_ctx.store, &sub_key)
@@ -1628,6 +1634,122 @@ mod tests {
             &did("did:jig:zMember"),
             &jig_pipeline::ingest_record::label_cid("#elsewhere")
         ));
+    }
+
+    type Hook = Box<dyn FnOnce(&AppState)>;
+
+    thread_local! {
+        /// Run once, after a subscription is registered and before the heads
+        /// for it are read: what changes there is what the recheck sees.
+        pub(super) static AFTER_REGISTER: std::cell::RefCell<Option<Hook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Heads go out on subscribe to who reads the channel, and not to a
+    /// member removed after the subscribe check and before they are sent.
+    #[tokio::test]
+    async fn heads_on_subscribe_skip_a_member_removed_while_it_registers() {
+        use jig_pipeline::persist::{ChannelTiering, StoredChannel, StoredMembership};
+        let (state, url) = start_test_server().await;
+        assert!(
+            state
+                .heads
+                .set(Arc::new(crate::v0_0_2_heads::Heads::new(
+                    state.ingest_ctx.clone(),
+                    Arc::new(state.config.federation.clone()),
+                    state.peers.clone(),
+                )))
+                .is_ok()
+        );
+        let store = &state.ingest_ctx.store;
+        let sequencer = jig_core::crypto::ed25519::generate_signing_key();
+        let id = jig_pipeline::ingest_record::label_cid("#private");
+        store
+            .upsert_channel(&StoredChannel {
+                id: id.clone(),
+                slug: "#private".to_string(),
+                visibility: "restricted".to_string(),
+                created_at: 0,
+                owner_did: "did:jig:zOwner".to_string(),
+                suite: "none".to_string(),
+                sequencer_did: jig_core::Did::from_ed25519_pubkey(
+                    sequencer.verifying_key().as_bytes(),
+                )
+                .to_did_jig_string(),
+                co_owners: Vec::new(),
+                tiering: ChannelTiering::legacy("#private", "restricted", "none"),
+            })
+            .unwrap();
+        // A head past what this server serves: sent on subscribe.
+        let head = jig_pipeline::ingest_record::RecordSigner {
+            channel_id: id.clone(),
+            key: &sequencer,
+            ingest_wall_ms: 1_000,
+            ingest_logical: 0,
+        }
+        .sign(
+            3,
+            &jig_pipeline::ingest_record::label_cid("bafyHead"),
+            jig_pipeline::ingest_record::GENESIS_PREV,
+        )
+        .unwrap();
+        assert!(matches!(
+            store.check_head(&id, &head.cose_bytes().unwrap()).unwrap(),
+            jig_pipeline::heads::HeadCheck::Ahead { .. }
+        ));
+        let member = test_identity();
+        let member_did = member.did_string();
+        store
+            .upsert_membership(&StoredMembership {
+                channel_id: id.clone(),
+                member_did: member_did.clone(),
+                role: "member".to_string(),
+                joined_at: 0,
+                source_block_cid: "bafyAdd".to_string(),
+            })
+            .unwrap();
+
+        // `removed`: the membership goes between the two checks.
+        for removed in [false, true] {
+            if removed {
+                let (id, did) = (id.clone(), member_did.clone());
+                AFTER_REGISTER.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move |state: &AppState| {
+                        state
+                            .ingest_ctx
+                            .store
+                            .remove_membership_by_id(&id, &did)
+                            .unwrap();
+                    }));
+                });
+            }
+            let mut ws = established(&url).await;
+            let sub = signed_subscribe_frame(
+                &member,
+                &audience(&state),
+                Scope::ChannelId {
+                    channel_id: id.clone(),
+                },
+            );
+            ws.send(TMessage::Text(serde_json::to_string(&sub).unwrap().into()))
+                .await
+                .unwrap();
+            // A frame after the subscribe: its answer comes after anything
+            // the subscribe sent.
+            ws.send(TMessage::Text("{not json".into())).await.unwrap();
+            let mut heads = 0;
+            loop {
+                match next_frame(&mut ws).await.frame {
+                    Frame::Head { channel_id, .. } => {
+                        assert_eq!(channel_id, id);
+                        heads += 1;
+                    }
+                    Frame::Error { code, .. } if code == "BAD_JSON" => break,
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            assert_eq!(heads, usize::from(!removed), "removed: {removed}");
+        }
     }
 
     /// Spin up the WSS handler on an ephemeral port and return the ws:// URL.
