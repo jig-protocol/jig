@@ -729,6 +729,11 @@ pub async fn ingest(
         ),
         None => None,
     };
+    #[cfg(test)]
+    PAST_THE_GATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(block_cid.clone());
     let mut resolved_channel = match channel_id {
         Some(id) => ctx.store.get_channel_by_id(id)?,
         None => None,
@@ -1744,6 +1749,12 @@ thread_local! {
     pub(crate) static BEFORE_LANDING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
+
+/// The blocks that have taken their channel's gate, by CID, in order: a
+/// test sees that a block waiting at a held gate has not gone on to be
+/// judged, which every block is only past the gate.
+#[cfg(test)]
+pub(crate) static PAST_THE_GATE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 fn run_before_landing_hook() {
@@ -6627,7 +6638,7 @@ mod tests {
     /// plaintext channel is frozen. So this shows the order on an open
     /// channel, where the post is still accepted. The refusal follows with
     /// the MLS leaf swap.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_old_keys_post_racing_its_key_link_is_judged_after_it() {
         let ctx = test_ctx_allowing(&["channel-create", "member-add", "text-render", "key-link"]);
         let (owner, member, member2) = (person(), person(), person());
@@ -6649,15 +6660,54 @@ mod tests {
         .unwrap();
         let hi = serde_json::json!({"channel_id": chan, "body": "hi"});
 
-        // The member's key link, through ingest: at its landing, no post can
-        // take the channel's gate, so none is judged until the link lands.
-        let store = ctx.store.clone();
-        let channel = chan.clone();
-        let content_could_pass = std::rc::Rc::new(std::cell::Cell::new(true));
-        let seen = content_could_pass.clone();
+        // The member's key link, through ingest. At its landing, with the
+        // gate held exclusive, the old key's post is started on another
+        // worker and given time: it waits at the gate, unjudged, and is
+        // judged and ordered once the link has landed.
+        let ctx = std::sync::Arc::new(ctx);
+        let post = signed_parts(
+            &member.key,
+            BlockKind::TextRender,
+            jig_core::EncryptionSuite::Unencrypted,
+            hi,
+        );
+        let post_cid = jig_core::BlockBundle {
+            manifest_bytes: &post.0,
+            code_bytes: &post.1,
+            resources: vec![],
+        }
+        .block_cid()
+        .unwrap()
+        .to_string();
+        let (hook_ctx, channel, post_cid_hook) = (ctx.clone(), chan.clone(), post_cid.clone());
+        let started: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<_>>>> =
+            std::sync::Arc::default();
+        let hook_started = started.clone();
+        let held_unjudged = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = held_unjudged.clone();
         super::BEFORE_LANDING.with(|h| {
             *h.borrow_mut() = Some(Box::new(move || {
-                seen.set(store.gate_free_for_content(&channel));
+                let (m, c, sig) = post;
+                let ctx = hook_ctx.clone();
+                *hook_started.lock().unwrap() = Some(tokio::spawn(async move {
+                    do_ingest(
+                        &ctx,
+                        m,
+                        c,
+                        sig,
+                        IngestSource::LocalClient {
+                            conn_id: 2,
+                            tiers: true,
+                        },
+                    )
+                    .await
+                }));
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let past = super::PAST_THE_GATE
+                    .lock()
+                    .unwrap()
+                    .contains(&post_cid_hook);
+                seen.set(!hook_ctx.store.gate_free_for_content(&channel) && !past);
             }));
         });
         let link = plain(
@@ -6669,14 +6719,13 @@ mod tests {
         .await
         .expect("the member links its key");
         assert!(
-            !content_could_pass.get(),
-            "a post cannot take the gate while the key link lands"
+            held_unjudged.get(),
+            "the post waits at the gate, unjudged, while the key link lands"
         );
         let linked = ctx.store.get_ingest_record(&link).unwrap().unwrap();
-
-        let posted = plain(&ctx, &member, BlockKind::TextRender, hi)
-            .await
-            .expect("an open channel takes the post");
+        let task = started.lock().unwrap().take().expect("the post started");
+        let posted = task.await.unwrap().expect("an open channel takes the post");
+        assert_eq!(posted, post_cid);
         let posted = ctx.store.get_ingest_record(&posted).unwrap().unwrap();
         assert!(
             posted.seq > linked.seq,
@@ -6714,6 +6763,89 @@ mod tests {
             .await
             .expect("the post lands once the gate is let go")
             .expect("an open channel takes the post");
+    }
+
+    /// JEP-0005 rule 7b: one key links to one other key in a channel. Two
+    /// links from the same key, one started while the other is about to land,
+    /// do not both land: a key link holds its channel's gate exclusive from
+    /// its check through its landing, so the second waits, is judged after
+    /// the first, and is refused as already linked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_key_links_from_one_key_racing_land_only_one() {
+        let ctx = test_ctx_allowing(&["channel-create", "member-add", "key-link"]);
+        let (owner, member, first_key, second_key) = (person(), person(), person(), person());
+        let chan = plain(
+            &ctx,
+            &owner,
+            BlockKind::ChannelCreate,
+            serde_json::json!({"slug": "#team"}),
+        )
+        .await
+        .unwrap();
+        plain(
+            &ctx,
+            &owner,
+            BlockKind::MemberAdd,
+            serde_json::json!({"channel_id": chan, "member_did": member.did}),
+        )
+        .await
+        .unwrap();
+
+        // At the first link's landing, the second is started on another
+        // worker and given time to land before the first does, as it would
+        // without the gate.
+        let ctx = std::sync::Arc::new(ctx);
+        let second = signed_parts(
+            &second_key.key,
+            BlockKind::KeyLink,
+            jig_core::EncryptionSuite::Unencrypted,
+            key_link(&member, &second_key, &chan, None),
+        );
+        let started: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<_>>>> =
+            std::sync::Arc::default();
+        let (hook_ctx, hook_started) = (ctx.clone(), started.clone());
+        let mut second = Some(second);
+        super::BEFORE_LANDING.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let Some((m, c, sig)) = second.take() else {
+                    return;
+                };
+                let ctx = hook_ctx.clone();
+                let task = tokio::spawn(async move {
+                    do_ingest(
+                        &ctx,
+                        m,
+                        c,
+                        sig,
+                        IngestSource::LocalClient {
+                            conn_id: 2,
+                            tiers: true,
+                        },
+                    )
+                    .await
+                });
+                *hook_started.lock().unwrap() = Some(task);
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }));
+        });
+        plain(
+            &ctx,
+            &first_key,
+            BlockKind::KeyLink,
+            key_link(&member, &first_key, &chan, None),
+        )
+        .await
+        .expect("the first link lands");
+        let task = started
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the second link started");
+        let refused = task.await.unwrap();
+        assert!(
+            matches!(&refused, Err(IngestError::KeyLinkRefused { detail }) if detail.contains("already linked")),
+            "{refused:?}"
+        );
     }
 
     /// #501 against #517's gate: a `member-remove` is judged on the membership
