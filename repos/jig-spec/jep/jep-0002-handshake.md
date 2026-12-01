@@ -39,6 +39,10 @@ Draft. Field names are provisional. The design behind this revision is
 1. After the transport opens, the client's first frame is `hello`:
    envelope versions it speaks, suites it implements, capabilities it wants, and a fresh
    random `nonce`. A server that dials another server adds `peer_did`, its own DID.
+   In a hello, `capabilities.block_kinds` lists every block kind the client implements
+   (JEP-0005 rule 11a). A server serves a client a channel only up to the first block
+   of a critical kind, added after `v0.2.0`, that the client does not list. Clients up
+   to `v0.2.0` list none.
 2. The server's first frame is `welcome`, signed by the server's DID key over its
    canonical bytes (domain `jig-handshake-welcome-v2`; v1 had no `server_nonce` or
    `tls_exporter`):
@@ -48,7 +52,7 @@ Draft. Field names are provisional. The design behind this revision is
    | `server_did` | The signing key, as a `did:jig` in its canonical lowercase spelling; a client MUST refuse any other spelling of it | OP-08 |
    | `v` | Chosen envelope version | OP-02 |
    | `suites` | Suites the server implements | OP-02, OP-03 |
-   | `capabilities` | Allowed block kinds, limits (including `max_future_skew_ms`), features (execution, federation) | OP-02, TM-01 |
+   | `capabilities` | Allowed block kinds (in a welcome, the server's allow-list), limits (including `max_future_skew_ms`), features (execution, federation) | OP-02, TM-01 |
    | `reputation` | Placeholder object; `null` until JEP-0003 | OP-10 |
    | `manifest` | CID and `seq` of the server's current `server-manifest` block | OP-02, OP-03 |
    | `key_link` | During a key change: the public key link (JEP-0012) from the server's old DID to `server_did`, signed by both keys; absent otherwise | OP-08 |
@@ -192,9 +196,19 @@ Draft. Field names are provisional. The design behind this revision is
     the `seq` of the `seen` it carries: the record names the block, the block embeds `seen`,
     and `seen`'s chain commits to the record at the earlier `seq`, so the block's record is
     not on that chain.
-11. A `member-remove` block, including a self-leave, carries `ends`: the CID of the
-    `member-add` it ends. A server MUST refuse a remove whose `ends` is not the member's
-    current membership.
+11. A `member-remove` block, including a self-leave, SHOULD carry `ends`, under the manifest
+    metadata key `ends`: the CID of the block that began the membership it ends (the
+    `member-add`, or the `channel-create` for a root owner). A server lists it as `since`
+    beside each member. A server MUST refuse a remove whose `ends` is present and is not the
+    member's current membership, and MAY refuse one without `ends`
+    (`[server] require_remove_ends`; off by default in v0.2.x, so that removes from authors
+    that predate `ends` still land). A remove without `ends` that was written, by its
+    `hlc_ts`, more than `max_future_skew_ms` before the current membership began, by its
+    `ingest` record's clock, is refused as well, with `REMOVE_PREDATES_MEMBERSHIP`. A device
+    whose clock is slow by more than that is refused only while its clock reads before the
+    membership began: a remove it writes later lands, and the refusal says how much later
+    (`retry_after_ms`) when that is under an hour. A remove of someone who is not a member
+    changes nothing, whatever it names.
 
 ## Manifest log
 
