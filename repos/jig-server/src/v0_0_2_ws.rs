@@ -683,6 +683,25 @@ fn authorize_subscribe(
     .map_err(SubscribeRefusal::Gate)
 }
 
+/// Whether `who` may still read the channel `channel_id`, checked against its
+/// row as it is now, archived or not: for what goes straight to the socket
+/// rather than through fanout's per-delivery check. A channel with no row
+/// here yet is read as at subscribe; one the store cannot answer for is not.
+fn still_reads(state: &AppState, who: &SubscriberIdentity, channel_id: &str) -> bool {
+    let SubscriberIdentity::Did(did) = who else {
+        return true;
+    };
+    match state
+        .ingest_ctx
+        .store
+        .get_channel_by_id_including_archived(channel_id)
+    {
+        Ok(Some(channel)) => authorize_subscribe(state, &channel, did).is_ok(),
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
 // ---- Per-frame dispatch ----------------------------------------------------
 
 /// The error code for a `head` frame on a connection whose welcome did not
@@ -1082,14 +1101,7 @@ async fn handle_client_frame(
             // through fanout's per-delivery check, so the read check runs
             // again here: a membership removed since the one above is not
             // read past.
-            let still_reads = match (&who, state.ingest_ctx.store.get_channel_by_id(&sub_key)) {
-                (SubscriberIdentity::Did(did), Ok(Some(channel))) => {
-                    authorize_subscribe(state, &channel, did).is_ok()
-                }
-                (SubscriberIdentity::Did(_), Err(_)) => false,
-                _ => true,
-            };
-            if session.heads && still_reads {
+            if session.heads && still_reads(state, &who, &sub_key) {
                 for record_b64 in
                     crate::v0_0_2_heads::for_subscriber(&state.ingest_ctx.store, &sub_key)
                 {
@@ -1570,6 +1582,53 @@ mod tests {
     use tempfile::tempdir;
     use tokio::net::TcpListener;
     use tokio_tungstenite::{connect_async, tungstenite::Message as TMessage};
+
+    /// The read check for heads sent on subscribe holds an archived channel
+    /// to its row, as the subscribe check does: archived, a restricted
+    /// channel has no members, so a member reads it no more than a stranger
+    /// does. A channel with no row here yet is read.
+    #[test]
+    fn an_archived_channels_heads_go_only_to_who_still_reads_it() {
+        use jig_pipeline::persist::{ChannelTiering, StoredChannel, StoredMembership};
+        let state = AppState::for_test().unwrap();
+        let store = &state.ingest_ctx.store;
+        let id = jig_pipeline::ingest_record::label_cid("#private");
+        store
+            .upsert_channel(&StoredChannel {
+                id: id.clone(),
+                slug: "#private".to_string(),
+                visibility: "restricted".to_string(),
+                created_at: 0,
+                owner_did: "did:jig:zOwner".to_string(),
+                suite: "none".to_string(),
+                sequencer_did: String::new(),
+                co_owners: Vec::new(),
+                tiering: ChannelTiering::legacy("#private", "restricted", "none"),
+            })
+            .unwrap();
+        store
+            .upsert_membership(&StoredMembership {
+                channel_id: id.clone(),
+                member_did: "did:jig:zMember".to_string(),
+                role: "member".to_string(),
+                joined_at: 0,
+                source_block_cid: "bafyAdd".to_string(),
+            })
+            .unwrap();
+        let did = |d: &str| SubscriberIdentity::Did(d.to_string());
+        assert!(still_reads(&state, &did("did:jig:zMember"), &id));
+        assert!(!still_reads(&state, &did("did:jig:zStranger"), &id));
+
+        assert!(store.archive_channel_by_id(&id, 1).unwrap());
+        for who in ["did:jig:zMember", "did:jig:zStranger"] {
+            assert!(!still_reads(&state, &did(who), &id), "{who}");
+        }
+        assert!(still_reads(
+            &state,
+            &did("did:jig:zMember"),
+            &jig_pipeline::ingest_record::label_cid("#elsewhere")
+        ));
+    }
 
     /// Spin up the WSS handler on an ephemeral port and return the ws:// URL.
     async fn start_test_server() -> (Arc<AppState>, String) {
