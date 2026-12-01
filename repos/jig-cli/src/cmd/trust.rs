@@ -441,6 +441,10 @@ pub async fn check_channel_chain(
     .await
 }
 
+/// How many of a gap's records a chain check reads with their blocks
+/// before it reads the rest as records alone ([`check_chain_in`]).
+const GAP_BLOCKS: usize = 32;
+
 /// A delivered block's bundle and signature, by block CID: what lets a
 /// chain check take the owner's `sequencer-set` in history (JEP-0005 rule
 /// 11a) rather than hold the new sequencer's record to the old one.
@@ -458,7 +462,7 @@ async fn check_chain_in(
     records: &[jig_client::chain::IngestRecord],
     bundles: &DeliveredBundles,
 ) -> Result<ChainCheck> {
-    use jig_client::chain::{ChannelChain, Step};
+    use jig_client::chain::{ChainBreak, ChannelChain, Step};
     let mut pins = Pins::load(pins_path)?;
     // Pinned under its slug; a channel read by its id is found by that.
     let pinned = pins
@@ -518,67 +522,178 @@ async fn check_chain_in(
     let mut sorted: Vec<_> = records.iter().collect();
     sorted.sort_by_key(|r| r.seq);
     let mut outcome = ChainCheck::Verified;
-    for record in sorted {
-        // With its block when this check holds it: a `sequencer-set` is then
-        // taken as the move it is (JEP-0005 rule 11a).
-        let accept = |chain: &mut ChannelChain,
-                      record: &jig_client::chain::IngestRecord,
-                      block: Option<&str>,
-                      bundle: Option<&(String, Option<String>)>| {
-            let before = chain.clone();
-            match bundle {
-                Some((bundle, sig)) => chain.accept_block(record, block, bundle, sig.as_deref()),
-                None => chain.accept(record, block),
+    // A carried channel is named by its id on this server.
+    let reference = match channel.sequencer {
+        Some(_) => channel.create_cid.clone(),
+        None => slug.to_string(),
+    };
+    // The DID gap-filling reads are addressed to, proven once, when first
+    // needed.
+    let mut proven: Option<std::result::Result<String, String>> =
+        audience.map(|a| Ok(a.to_string()));
+    // With its block when this check holds it: a `sequencer-set` is then
+    // taken as the move it is (JEP-0005 rule 11a). A move after history this
+    // device has not read is the unread run to read, not a contradiction.
+    let accept = |chain: &mut ChannelChain,
+                  record: &jig_client::chain::IngestRecord,
+                  block: Option<&str>,
+                  bundle: Option<&(String, Option<String>)>|
+     -> Result<std::result::Result<Step, (u64, u64)>> {
+        let before = chain.clone();
+        match match bundle {
+            // Held to the CID the bundle opens to, not the one the record
+            // names: a server that delivers another block is caught here.
+            Some((bundle, sig)) => {
+                let opened = opened_cid(bundle, sig);
+                chain.accept_block(record, opened.as_deref().or(block), bundle, sig.as_deref())
             }
-            .map_err(|e| chain_contradiction(pins_path, server, slug, &before, record, &e))
+            None => chain.accept_unverified(record),
+        } {
+            Ok(step) => Ok(Ok(step)),
+            Err(ChainBreak::MoveUnverified { from, to, .. }) => Ok(Err((from, to))),
+            Err(e) => Err(chain_contradiction(
+                pins_path, server, slug, &before, record, &e,
+            )),
+        }
+    };
+    let contradiction =
+        |before: &ChannelChain, record: &jig_client::chain::IngestRecord, e: &ChainBreak| {
+            chain_contradiction(pins_path, server, slug, before, record, e)
         };
-        let step = accept(
-            &mut chain,
+    // Take `record`; a move after an unread run reads the run first, then is
+    // judged again. `None` when the run cannot be read: the move is not
+    // taken, and the check stops there.
+    macro_rules! take {
+        ($record:expr, $block:expr, $bundle:expr) => {{
+            let mut read = Vec::new();
+            loop {
+                match accept(&mut chain, $record, $block, $bundle)? {
+                    Ok(step) => break Some(step),
+                    Err(hole) => {
+                        let audience = match &proven {
+                            Some(p) => p.clone(),
+                            None => {
+                                let p = crate::cmd::request_proof::audience(
+                                    server,
+                                    who,
+                                    crate::cmd::request_proof::Trust::Pinned,
+                                )
+                                .await
+                                .map_err(|e| format!("{e:#}"));
+                                proven = Some(p.clone());
+                                p
+                            }
+                        };
+                        // Each run is read at most once.
+                        if read.contains(&hole)
+                            || !match &audience {
+                                Ok(audience) => {
+                                    read_unread_run(
+                                        &mut chain,
+                                        who,
+                                        audience,
+                                        server,
+                                        &reference,
+                                        hole,
+                                        &contradiction,
+                                    )
+                                    .await?
+                                }
+                                Err(_) => false,
+                            }
+                        {
+                            outcome = ChainCheck::Unfilled {
+                                from: hole.0,
+                                to: hole.1,
+                            };
+                            break None;
+                        }
+                        read.push(hole);
+                    }
+                }
+            }
+        }};
+    }
+    'records: for record in sorted {
+        let Some(step) = take!(
             record,
             Some(&record.block_cid),
-            bundles.get(&record.block_cid),
-        )?;
+            bundles.get(&record.block_cid)
+        ) else {
+            break 'records;
+        };
         if let Step::Gap { from, to } = step {
-            // A carried channel is named by its id on this server.
-            let reference = match channel.sequencer {
-                Some(_) => channel.create_cid.as_str(),
-                None => slug,
-            };
-            let proven = match audience {
-                Some(audience) => Ok(audience.to_string()),
+            let audience = match &proven {
+                Some(p) => p.clone(),
                 None => {
-                    crate::cmd::request_proof::audience(
+                    let p = crate::cmd::request_proof::audience(
                         server,
                         who,
                         crate::cmd::request_proof::Trust::Pinned,
                     )
                     .await
+                    .map_err(|e| format!("{e:#}"));
+                    proven = Some(p.clone());
+                    p
                 }
             };
-            let filled = match proven {
-                Ok(audience) => fetch_records(who, &audience, server, reference, from, to).await,
-                Err(e) => Err(e),
+            // The same audience reads the gap's blocks: proving it again could
+            // open another pinned connection, which checks this log again.
+            let filled = match &audience {
+                Ok(audience) => fetch_records(who, audience, server, &reference, from, to).await,
+                Err(e) => Err(anyhow::anyhow!("{e}")),
             };
             match filled {
                 Ok(filler) if filler.len() as u64 == to - from => {
-                    for missing in &filler {
-                        // A gap's records come without their blocks. One the
-                        // chain does not take as it stands is checked again
-                        // with its block, which may be the move it crosses.
-                        let mut plain = chain.clone();
-                        if plain.accept(missing, None).is_ok() {
-                            chain = plain;
+                    for (i, missing) in filler.iter().enumerate() {
+                        // A gap's records come without their blocks. Up to
+                        // `GAP_BLOCKS` of them are checked with their own,
+                        // which may carry a key link or be the move the gap
+                        // crosses; past that, a record is read with its block
+                        // only if the chain does not take it alone, so a
+                        // long gap costs no request per record. A record
+                        // taken alone is history this device has not read:
+                        // no move after it is taken until it is
+                        // ([`ChannelChain::accept_unverified`]). The block
+                        // must be the one the record names.
+                        if i >= GAP_BLOCKS {
+                            let mut plain = chain.clone();
+                            if plain.accept_unverified(missing).is_ok() {
+                                chain = plain;
+                                continue;
+                            }
+                        }
+                        let block = match &audience {
+                            Ok(audience) => fetch_block(who, audience, server, &missing.block_cid)
+                                .await
+                                .ok(),
+                            Err(_) => None,
+                        };
+                        let cid = block
+                            .as_ref()
+                            .and_then(|(bundle, sig)| opened_cid(bundle, sig));
+                        let block = block.filter(|_| cid.is_some());
+                        if block.is_none() {
+                            // Unread: taken alone, as above, or refused.
+                            let before = chain.clone();
+                            chain
+                                .accept_unverified(missing)
+                                .map_err(|e| contradiction(&before, missing, &e))?;
                             continue;
                         }
-                        let block = fetch_block(who, server, &missing.block_cid).await.ok();
-                        accept(&mut chain, missing, None, block.as_ref())?;
+                        if take!(missing, cid.as_deref(), block.as_ref()).is_none() {
+                            break 'records;
+                        }
                     }
-                    accept(
-                        &mut chain,
+                    if take!(
                         record,
                         Some(&record.block_cid),
-                        bundles.get(&record.block_cid),
-                    )?;
+                        bundles.get(&record.block_cid)
+                    )
+                    .is_none()
+                    {
+                        break 'records;
+                    }
                 }
                 // Short, refused or unreachable: what follows stays unchecked.
                 _ => {
@@ -597,6 +712,68 @@ async fn check_chain_in(
         pins.advance_chain(server, &channel.create_cid, head)?;
     }
     Ok(outcome)
+}
+
+/// The CID of the block `bundle` and `sig` make, if it opens.
+fn opened_cid(bundle: &str, sig: &Option<String>) -> Option<String> {
+    jig_client::open::open(&jig_client::DeliveredBlock {
+        bundle_b64: bundle.to_string(),
+        sig_b64: sig.clone(),
+        receipts: Vec::new(),
+        delivery_cid: String::new(),
+        ingest: None,
+    })
+    .ok()
+    .map(|o| o.cid)
+}
+
+/// Read `chain`'s unread run `from..to` ([`jig_client::chain::ChainBreak::
+/// MoveUnverified`]): its records, each with its block, filled in below the
+/// head, so the key links among them count before a move after them is
+/// judged (JEP-0005 rules 7b and 11a). Whether the run is now read: `false`
+/// when history dropped (`from == to`), when a record or block cannot be
+/// read, or when the records do not connect.
+async fn read_unread_run(
+    chain: &mut jig_client::chain::ChannelChain,
+    who: &jig_client::Identity,
+    audience: &str,
+    server: &str,
+    reference: &str,
+    (from, to): (u64, u64),
+    contradiction: &impl Fn(
+        &jig_client::chain::ChannelChain,
+        &jig_client::chain::IngestRecord,
+        &jig_client::chain::ChainBreak,
+    ) -> anyhow::Error,
+) -> Result<bool> {
+    if from >= to {
+        return Ok(false);
+    }
+    let Ok(records) = fetch_records(who, audience, server, reference, from, to).await else {
+        return Ok(false);
+    };
+    if records.len() as u64 != to - from {
+        return Ok(false);
+    }
+    for record in &records {
+        let Ok((bundle, sig)) = fetch_block(who, audience, server, &record.block_cid).await else {
+            return Ok(false);
+        };
+        let Some(cid) = opened_cid(&bundle, &sig) else {
+            return Ok(false);
+        };
+        let before = chain.clone();
+        match chain.accept_block(record, Some(&cid), &bundle, sig.as_deref()) {
+            Ok(_) => {}
+            // A move in the run that history this check cannot read still
+            // keeps from being judged: the run is not read, not contradicted.
+            Err(jig_client::chain::ChainBreak::MoveUnverified { .. }) => return Ok(false),
+            Err(e) => return Err(contradiction(&before, record, &e)),
+        }
+    }
+    Ok(chain
+        .head()
+        .is_none_or(|h| !h.gaps.iter().any(|g| g.from < to && g.to == to)))
 }
 
 /// Hold a fetched page of `slug`'s history to the pinned chain
@@ -1025,6 +1202,7 @@ async fn check_manifest_in(
             slug: String::new(),
             suite: "none".into(),
             owner_did: welcome.server_did.clone(),
+            co_owners: Vec::new(),
             chain_head: None,
             sequencer: None,
         },
@@ -1150,9 +1328,10 @@ pub async fn show(who: &jig_client::Identity, server: &str) -> Result<()> {
 }
 
 /// Block `cid` of `server`, its bundle and signature, read with a proof
-/// addressed to the server's pinned DID.
+/// addressed to `audience`, the server's DID as already proven.
 async fn fetch_block(
     who: &jig_client::Identity,
+    audience: &str,
     server: &str,
     cid: &str,
 ) -> Result<(String, Option<String>)> {
@@ -1161,14 +1340,11 @@ async fn fetch_block(
         bundle_b64: String,
         sig_b64: Option<String>,
     }
-    let audience =
-        crate::cmd::request_proof::audience(server, who, crate::cmd::request_proof::Trust::Pinned)
-            .await?;
     let base = crate::cmd::channel::base_http_url(server);
     let url = format!("{base}/api/v1/blocks/{cid}");
     let proof = jig_client::read_auth::ReadProof::sign(
         who,
-        &audience,
+        audience,
         "GET",
         jig_client::read_auth::signable_path(&url),
     );
@@ -1335,6 +1511,23 @@ mod tests {
         .unwrap()
     }
 
+    /// [`sign`] for a block whose real CID is `cid`.
+    fn sign_cid(
+        key: &ed25519_dalek::SigningKey,
+        seq: u64,
+        cid: &str,
+        prev: [u8; 32],
+    ) -> IngestRecord {
+        RecordSigner {
+            channel_id: label_cid("bafyCreate"),
+            key,
+            ingest_wall_ms: 1_000 + seq,
+            ingest_logical: 0,
+        }
+        .sign(seq, cid, prev)
+        .unwrap()
+    }
+
     /// A pin store holding `#ops` on [`SERVER`], sequenced by `key`, verified
     /// up to `head`.
     fn pinned(
@@ -1355,6 +1548,7 @@ mod tests {
                 slug: String::new(),
                 suite: "none".into(),
                 owner_did: did,
+                co_owners: Vec::new(),
                 chain_head: None,
                 sequencer: None,
             },
@@ -1610,8 +1804,6 @@ mod tests {
         };
         let r0 = sign(&key, 0, "bafyCreate", GENESIS_PREV);
         let r1 = sign(&key, 1, "bafyA", r0.hash());
-        let r2 = sign(&new, 2, "set", r1.hash());
-        let r3 = sign(&new, 3, "bafyB", r2.hash());
         let channel: cid::Cid = label_cid("bafyCreate").parse().unwrap();
         let held = ContractOffer::sign(
             &key,
@@ -1653,6 +1845,8 @@ mod tests {
             serde_json::Value::Object(set.to_metadata().into_iter().collect()),
         );
         let b64 = base64::engine::general_purpose::STANDARD;
+        let r2 = sign_cid(&new, 2, &block.cid(), r1.hash());
+        let r3 = sign(&new, 3, "bafyB", r2.hash());
         let bundles: DeliveredBundles = [(
             r2.block_cid.clone(),
             (
@@ -1683,6 +1877,28 @@ mod tests {
             Some(did(&new).as_str())
         );
 
+        // The same move delivered for a record that names another block: the
+        // server sent a block that is not the record's, and nothing moves.
+        let other = sign(&new, 2, "bafyOther", r1.hash());
+        let (move_bundle, move_sig) = bundles.get(&r2.block_cid).cloned().unwrap();
+        let misplaced: DeliveredBundles = [(other.block_cid.clone(), (move_bundle, move_sig))]
+            .into_iter()
+            .collect();
+        let wrong = tempfile::tempdir().unwrap();
+        let path = pinned(wrong.path(), &key, Some(&r1));
+        assert!(
+            check_chain_in(&path, &who, None, SERVER, "#ops", &[other], &misplaced)
+                .await
+                .is_err()
+        );
+        assert_eq!(head_seq(&path), Some(1));
+        assert_eq!(
+            Pins::load(&path)
+                .unwrap()
+                .moved_to(SERVER, &label_cid("bafyCreate")),
+            None
+        );
+
         let bare = tempfile::tempdir().unwrap();
         let path = pinned(bare.path(), &key, Some(&r1));
         assert!(
@@ -1699,6 +1915,132 @@ mod tests {
             .is_err()
         );
         assert_eq!(head_seq(&path), Some(1));
+    }
+
+    /// A move after a record this device took without its block (JEP-0005
+    /// rules 7b and 11a): that record may be a key link that moved the
+    /// owner's standing, so the move is judged only once its block is read.
+    /// When it cannot be read, the move is not taken: the check stops there,
+    /// and the pin holds where it was.
+    #[tokio::test]
+    async fn a_move_after_unread_history_is_not_taken_when_it_cannot_be_read() {
+        use base64::Engine as _;
+        use jig_core::contract::{ContractAccept, ContractOffer, Grant, ManifestRef};
+        let dir = tempfile::tempdir().unwrap();
+        let who = jig_client::Identity::generate_for_tests(dir.path());
+        let [key, new] = std::array::from_fn(|_| jig_core::crypto::ed25519::generate_signing_key());
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let r0 = sign(&key, 0, "bafyCreate", GENESIS_PREV);
+        let r1 = sign(&key, 1, "bafyA", r0.hash());
+        let channel: cid::Cid = label_cid("bafyCreate").parse().unwrap();
+        let held = ContractOffer::sign(
+            &key,
+            &did(&new),
+            channel,
+            Grant::Read,
+            b"create".to_vec(),
+            b"head".to_vec(),
+            ManifestRef {
+                cid: channel,
+                seq: 0,
+            },
+            vec![],
+        );
+        let set = jig_core::sequencer_move::SequencerSet {
+            channel_id: label_cid("bafyCreate"),
+            sequencer: did(&new),
+            head: jig_core::sequencer_move::CitedHead {
+                seq: 1,
+                hash: r1.hash(),
+            },
+            accept: ContractAccept::sign_move(
+                &new,
+                &held,
+                ManifestRef {
+                    cid: channel,
+                    seq: 1,
+                },
+                vec![],
+                vec![],
+                vec![],
+            ),
+            reinstalls: vec![],
+        };
+        let block = jig_client::blocks::build_with_metadata(
+            &jig_client::Identity::from_signing_key(key.clone()),
+            jig_core::BlockKind::SequencerSet,
+            jig_core::HlcTimestamp::now_wall(jig_core::Did::from_ed25519_pubkey(&[1; 32])),
+            serde_json::Value::Object(set.to_metadata().into_iter().collect()),
+        );
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let r2 = sign_cid(&new, 2, &block.cid(), r1.hash());
+        let bundles: DeliveredBundles = [(
+            r2.block_cid.clone(),
+            (
+                b64.encode(block.canonical_bytes()),
+                Some(b64.encode(&block.sender_sig)),
+            ),
+        )]
+        .into_iter()
+        .collect();
+
+        // The pin holds record 1, taken without its block.
+        let path = pinned(dir.path(), &key, Some(&r0));
+        let mut chain = jig_client::chain::ChannelChain::new(
+            &label_cid("bafyCreate"),
+            &did(&key),
+            Some(jig_client::chain::ChainHead::of(&r0)),
+        );
+        chain.accept_unverified(&r1).unwrap();
+        let mut pins = Pins::load(&path).unwrap();
+        pins.advance_chain(SERVER, "#ops", chain.head().unwrap())
+            .unwrap();
+        // No server to read record 1's block from: the move is not taken.
+        let got = check_chain_in(
+            &path,
+            &who,
+            None,
+            SERVER,
+            "#ops",
+            std::slice::from_ref(&r2),
+            &bundles,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, ChainCheck::Unfilled { from: 1, to: 2 });
+        assert_eq!(head_seq(&path), Some(1));
+        let pins = Pins::load(&path).unwrap();
+        assert_eq!(pins.moved_to(SERVER, &label_cid("bafyCreate")), None);
+
+        // Record 1 delivered in the same check but without its block: the
+        // same.
+        let bare = tempfile::tempdir().unwrap();
+        let path = pinned(bare.path(), &key, Some(&r0));
+        let got = check_chain_in(
+            &path,
+            &who,
+            None,
+            SERVER,
+            "#ops",
+            &[r1.clone(), r2.clone()],
+            &bundles,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, ChainCheck::Unfilled { from: 1, to: 2 });
+        let pins = Pins::load(&path).unwrap();
+        assert_eq!(pins.moved_to(SERVER, &label_cid("bafyCreate")), None);
+
+        // The same move, on a pin that read record 1, is taken.
+        let read = tempfile::tempdir().unwrap();
+        let path = pinned(read.path(), &key, Some(&r1));
+        let got = check_chain_in(&path, &who, None, SERVER, "#ops", &[r2], &bundles)
+            .await
+            .unwrap();
+        assert_eq!(got, ChainCheck::Verified);
+        assert_eq!(head_seq(&path), Some(2));
     }
 
     #[tokio::test]
@@ -2012,6 +2354,9 @@ mod tests {
                 record: None,
                 high: None,
                 moves: Vec::new(),
+                key_links: Vec::new(),
+                gaps: Vec::new(),
+                owners_unknown_from: None,
                 recent: Default::default(),
             },
         )

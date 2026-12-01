@@ -60,12 +60,71 @@ pub struct ChainHead {
     /// moved, and in a pin written before moves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub moves: Vec<HeadMove>,
+    /// The channel-scoped key links this client verified in the chain up to
+    /// here (JEP-0005 rule 7b), oldest first: what carries a root owner to
+    /// its new key ([`jig_core::sequencer_move::root_owners`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_links: Vec<HeadKeyLink>,
+    /// The runs of records a live stream went past ([`ChannelChain::
+    /// accept_live`]), each with the hashes either side of it: a record
+    /// filled in later is held to the chain from the record before the run,
+    /// in order, so the key link it carries is kept only once it connects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<HeadGap>,
+    /// The first `seq` of a run this chain dropped before it connected
+    /// ([`MAX_HEAD_GAPS`], [`MAX_GAP_LINKS`], or a run that did not meet the
+    /// record after it): the key links in it were never seen, so the
+    /// channel's owners are not known past it, and no move after it is
+    /// taken (JEP-0005 rules 7b and 11a). `None` while none was dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owners_unknown_from: Option<u64>,
     /// The hashes of the last records this chain accepted in a row, up to
     /// and including the head: what a block's `seen` is compared with when
     /// it names a record behind the head (JEP-0002 rule 10). Empty in a pin
     /// written before they were kept.
     #[serde(default, skip_serializing_if = "RecentHashes::is_empty")]
     pub recent: RecentHashes,
+}
+
+/// The most runs a head keeps open ([`ChainHead::gaps`]): past it the
+/// oldest is dropped with its provisional links, which then count for
+/// nothing. A server that skips a live stream ahead again and again cannot
+/// grow the pin without bound.
+pub const MAX_HEAD_GAPS: usize = 64;
+
+/// The most provisional key links one run keeps ([`HeadGap::links`]): past
+/// it the run is dropped whole.
+pub const MAX_GAP_LINKS: usize = 64;
+
+/// A run of records, `from` up to `to` (exclusive), that a chain went past
+/// and has not yet filled in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadGap {
+    /// The first record of the run, as it was opened.
+    #[serde(default)]
+    pub start: u64,
+    /// The next record to connect.
+    pub from: u64,
+    /// The record after the run, which the chain holds.
+    pub to: u64,
+    /// Hex hash the record at `from` must name as its `prev`.
+    pub prev: String,
+    /// Hex hash the last record of the run must have: the `prev` of the
+    /// record at `to`.
+    pub end: String,
+    /// The key links of the records connected so far, kept once the whole
+    /// run meets the record at `to`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<HeadKeyLink>,
+}
+
+/// A `key-link` in a channel's chain, as a client keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadKeyLink {
+    /// The `seq` of its record: it is in force for the records after it.
+    pub seq: u64,
+    pub old: String,
+    pub new: String,
 }
 
 /// The features a request outside a connection declares in its
@@ -170,6 +229,9 @@ impl ChainHead {
             record: Some(record.clone()),
             high: None,
             moves: Vec::new(),
+            key_links: Vec::new(),
+            gaps: Vec::new(),
+            owners_unknown_from: None,
             recent: {
                 let mut recent = RecentHashes::default();
                 recent.push(record.seq, record.hash());
@@ -201,12 +263,34 @@ impl ChainHead {
     /// The head at `record`, which comes after this one, keeping the
     /// highest clock accepted so far, and the hashes kept so far with
     /// `record`'s after them.
+    /// Owner history is not known past `seq` ([`Self::owners_unknown_from`]).
+    fn lose_owners_from(&mut self, seq: u64) {
+        self.owners_unknown_from = Some(self.owners_unknown_from.map_or(seq, |s| s.min(seq)));
+    }
+
+    /// The first hole in owner history before `seq`, as `(from, to)`: an
+    /// open run whose records' blocks this chain has not checked, or, with
+    /// `from == to`, history it dropped and cannot check again.
+    pub fn owner_hole_before(&self, seq: u64) -> Option<(u64, u64)> {
+        if let Some(lost) = self.owners_unknown_from.filter(|&s| s < seq) {
+            return Some((lost, lost));
+        }
+        self.gaps
+            .iter()
+            .filter(|g| g.from < seq)
+            .min_by_key(|g| g.from)
+            .map(|g| (g.from, g.to))
+    }
+
     fn after(mut self, record: &IngestRecord) -> Self {
         let mut next = Self::of(record);
         if (record.ingest_wall_ms, record.ingest_logical) < self.clock_high() {
             next.high = self.high_record().cloned();
         }
         next.moves = self.moves.clone();
+        next.key_links = self.key_links.clone();
+        next.gaps = self.gaps.clone();
+        next.owners_unknown_from = self.owners_unknown_from;
         // A head pinned before the ring was kept has none: start it at the
         // head itself, so the record this device last verified stays in it.
         if self.recent.is_empty()
@@ -278,6 +362,16 @@ pub enum ChainBreak {
     /// move names.
     #[error("record {seq}'s block is a sequencer move that does not hold: {why}")]
     BadMove { seq: u64, why: String },
+    /// A `sequencer-set` after records whose blocks this client has not
+    /// checked, `from..to` (`from == to`: history it can no longer check): a
+    /// key link among them may have moved an owner's standing, so who may
+    /// move the channel is not known there. Not taken until they are read
+    /// (JEP-0005 rules 7b and 11a); not a contradiction.
+    #[error(
+        "record {seq}'s block is a sequencer move after records {from}..{to}, whose blocks \
+         this device has not checked: who may move the channel is not known there"
+    )]
+    MoveUnverified { seq: u64, from: u64, to: u64 },
 }
 
 impl ChainBreak {
@@ -294,6 +388,7 @@ impl ChainBreak {
             Self::RetiredKey { .. } => "chain-retired-key",
             Self::Superseded { .. } => "chain-superseded",
             Self::BadMove { .. } => "chain-bad-move",
+            Self::MoveUnverified { .. } => "chain-move-unverified",
         }
     }
 
@@ -641,6 +736,24 @@ pub struct ChannelChain {
     /// ([`Self::with_moves`]), or taken from the first record it is given.
     /// A head made from none takes them.
     prior_moves: Vec<HeadMove>,
+    /// The record below the head [`Self::fill_gap`] just connected, for its
+    /// key link to be kept.
+    connected: Option<Connected>,
+    /// Whether the record being accepted came with its own block, read: only
+    /// such a record fills a run of unread history ([`Self::fill_gap`]), since
+    /// any record may be a key link.
+    reading_block: bool,
+}
+
+/// A record [`ChannelChain::fill_gap`] connected: inside the run ending at
+/// `run`, still open, or (`None`) the one that closed its run whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Connected {
+    seq: u64,
+    /// The connected record's hash, hex: only that record keeps a link by
+    /// it, not another at the same `seq`.
+    hash: String,
+    run: Option<u64>,
 }
 
 impl ChannelChain {
@@ -668,6 +781,8 @@ impl ChannelChain {
             clock_defects: Vec::new(),
             owners: Vec::new(),
             prior_moves: Vec::new(),
+            connected: None,
+            reading_block: false,
         }
     }
 
@@ -775,6 +890,7 @@ impl ChannelChain {
         record: &IngestRecord,
         block_cid: Option<&str>,
     ) -> Result<Step, ChainBreak> {
+        self.connected = None;
         // Which of the sequencer's DIDs signed it; one outside the chain is
         // held to the current DID, and fails as before. Past a move
         // (JEP-0005 rule 11a), the record is the new sequencer's alone, and
@@ -841,6 +957,9 @@ impl ChannelChain {
         };
         if record.seq == head.seq {
             return if hex::encode(record.hash()) == head.hash {
+                // The head itself, read again: with its block, it closes an
+                // unread run that ends at it ([`Self::accept_unverified`]).
+                self.fill_gap(record);
                 Ok(Step::Behind)
             } else {
                 Err(ChainBreak::Rewritten { seq: record.seq })
@@ -861,6 +980,7 @@ impl ChannelChain {
             });
         }
         if record.seq < head.seq {
+            self.fill_gap(record);
             return Ok(Step::Behind);
         }
         if record.seq > head.seq + 1 {
@@ -959,15 +1079,29 @@ impl ChannelChain {
         sig_b64: Option<&str>,
         step: impl FnOnce(&mut Self) -> Result<Step, ChainBreak>,
     ) -> Result<Step, ChainBreak> {
+        let link = self.key_link_in(record, bundle_b64, sig_b64);
         let Some(moved) = self.move_in(record, bundle_b64, sig_b64)? else {
-            return step(self);
+            let read = Self::block_of(record, bundle_b64, sig_b64);
+            self.reading_block = read;
+            let result = step(self);
+            self.reading_block = false;
+            self.keep_key_link(record, link);
+            if !read && let Ok(Step::Next | Step::Gap { .. }) = result {
+                self.mark_unread(record);
+            }
+            return result;
         };
         let saved = self.head.clone();
         let saved_prior = self.prior_moves.clone();
+        // Whether the move is taken on trust of this step: undone with the
+        // head if the step does not take the chain to its record.
+        let mut speculative = true;
         match self.head.as_mut() {
             Some(head) => {
                 if record.seq > head.seq && !head.moves.iter().any(|m| m.seq == moved.seq) {
                     head.moves.push(moved);
+                } else {
+                    speculative = false;
                 }
             }
             // No head yet: the move is checked as the chain's first, and the
@@ -978,18 +1112,182 @@ impl ChannelChain {
                 }
             }
         }
+        self.reading_block = Self::block_of(record, bundle_b64, sig_b64);
         let result = step(self);
+        self.reading_block = false;
         let advanced = self
             .head
             .as_ref()
             .is_some_and(|h| h.seq == record.seq && h.hash == hex::encode(record.hash()));
-        if !advanced {
+        // A move the head already holds, read again below it, keeps what the
+        // read filled in.
+        if result.is_err() || (speculative && !advanced) {
             self.head = saved;
         }
         if result.is_err() {
             self.prior_moves = saved_prior;
         }
         result
+    }
+
+    /// Whether `bundle_b64` is `record`'s own block, read far enough to say
+    /// it is no key link it cannot vouch for: what lets a record fill a run
+    /// of unread history. The CID covers the block's kind, so an unsigned
+    /// block of another kind (one from before signed delivery) is read; an
+    /// unsigned key link is not, nor a block that does not open or is
+    /// another record's.
+    fn block_of(record: &IngestRecord, bundle_b64: &str, sig_b64: Option<&str>) -> bool {
+        crate::open::open(&crate::DeliveredBlock {
+            bundle_b64: bundle_b64.to_string(),
+            sig_b64: sig_b64.map(str::to_string),
+            receipts: Vec::new(),
+            delivery_cid: String::new(),
+            ingest: None,
+        })
+        .is_ok_and(|o| {
+            o.cid == record.block_cid
+                && (o.manifest.kind != Some(jig_core::BlockKind::KeyLink)
+                    || o.authenticity == crate::open::Authenticity::Verified)
+        })
+    }
+
+    /// The `(old, new)` DIDs of `bundle_b64`, if it is the verified block of
+    /// `record` and a key link for this channel (JEP-0005 rule 7b).
+    fn key_link_in(
+        &self,
+        record: &IngestRecord,
+        bundle_b64: &str,
+        sig_b64: Option<&str>,
+    ) -> Option<(String, String)> {
+        let opened = crate::open::open(&crate::DeliveredBlock {
+            bundle_b64: bundle_b64.to_string(),
+            sig_b64: sig_b64.map(str::to_string),
+            receipts: Vec::new(),
+            delivery_cid: String::new(),
+            ingest: None,
+        })
+        .ok()?;
+        if opened.manifest.kind != Some(jig_core::BlockKind::KeyLink)
+            || opened.authenticity != crate::open::Authenticity::Verified
+            || opened.cid != record.block_cid
+        {
+            return None;
+        }
+        jig_core::sequencer_move::key_link_dids(
+            &opened.manifest.metadata,
+            &opened.sender,
+            &self.channel_id,
+        )
+    }
+
+    /// Keep `link`, `record`'s key link, once `record` is in the chain the
+    /// head holds: the head itself, or a record [`Self::fill_gap`] connected
+    /// below it. A record that does not connect keeps nothing.
+    fn keep_key_link(&mut self, record: &IngestRecord, link: Option<(String, String)>) {
+        // Taken whatever the record carries: what one record connected is
+        // never another's.
+        let connected = self
+            .connected
+            .take()
+            .filter(|c| c.seq == record.seq && c.hash == hex::encode(record.hash()));
+        let Some((old, new)) = link else {
+            return;
+        };
+        let Some(head) = self.head.as_mut() else {
+            return;
+        };
+        let link = HeadKeyLink {
+            seq: record.seq,
+            old,
+            new,
+        };
+        let kept = match connected {
+            // Inside a run still open: provisional until the run connects.
+            Some(Connected { run: Some(to), .. }) => {
+                if let Some(at) = head.gaps.iter().position(|g| g.to == to) {
+                    if head.gaps[at].links.len() < MAX_GAP_LINKS {
+                        head.gaps[at].links.push(link);
+                    } else {
+                        // More links than a run keeps: the run, and every
+                        // link in it, counts for nothing.
+                        let dropped = head.gaps.remove(at);
+                        head.lose_owners_from(dropped.start);
+                    }
+                }
+                return;
+            }
+            Some(Connected { run: None, .. }) => true,
+            None => head.seq == record.seq && head.hash == hex::encode(record.hash()),
+        };
+        if kept && !head.key_links.iter().any(|l| l.seq == record.seq) {
+            head.key_links.push(link);
+            head.key_links.sort_by_key(|l| l.seq);
+        }
+    }
+
+    /// A record below the head: if it is the next one of a run the chain
+    /// went past, and names the one before it, it connects, and the run
+    /// moves on past it. A run filled to its end that meets the record after
+    /// it is whole: the key links found in it are kept. One that does not
+    /// meet it is dropped with them, and so is a record that does not
+    /// connect: behind, holding nothing.
+    fn fill_gap(&mut self, record: &IngestRecord) {
+        // A record without its block may be a key link: it fills nothing.
+        // Record 0 is the channel-create, never one.
+        if !self.reading_block && record.seq != 0 {
+            return;
+        }
+        let Some(head) = self.head.as_mut() else {
+            return;
+        };
+        let Some(at) = head
+            .gaps
+            .iter()
+            .position(|g| g.from == record.seq && g.prev == record.prev)
+        else {
+            return;
+        };
+        let gap = &mut head.gaps[at];
+        gap.from += 1;
+        gap.prev = hex::encode(record.hash());
+        if gap.from < gap.to {
+            self.connected = Some(Connected {
+                seq: record.seq,
+                hash: gap.prev.clone(),
+                run: Some(gap.to),
+            });
+            return;
+        }
+        let gap = head.gaps.remove(at);
+        if gap.prev != gap.end {
+            head.lose_owners_from(gap.start);
+            return;
+        }
+        for link in gap.links {
+            if !head.key_links.iter().any(|l| l.seq == link.seq) {
+                head.key_links.push(link);
+            }
+        }
+        head.key_links.sort_by_key(|l| l.seq);
+        self.connected = Some(Connected {
+            seq: record.seq,
+            hash: hex::encode(record.hash()),
+            run: None,
+        });
+    }
+
+    /// The channel's root owners as of `seq`: the owners this client was
+    /// given, carried along the key links it verified before `seq`.
+    pub fn owners_at(&self, seq: u64) -> Vec<String> {
+        let links = self
+            .head
+            .as_ref()
+            .map(|h| h.key_links.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .filter(|l| l.seq < seq)
+            .map(|l| (l.old.clone(), l.new.clone()));
+        jig_core::sequencer_move::root_owners(self.owners.clone(), links)
     }
 
     /// The move `bundle_b64` makes, if it is an owner's `sequencer-set`.
@@ -1026,14 +1324,31 @@ impl ChannelChain {
         }
         set.check_record(record.seq, &record.prev, &record.sequencer)
             .map_err(|e| bad(e.to_string()))?;
+        // Owners are judged only on whole history: a key link in a run this
+        // chain has not read may have moved one, whoever signed the move.
+        // That includes the records between the head and the move, and with
+        // no head, everything before it.
+        let hole = match self.head.as_ref() {
+            Some(head) => head
+                .owner_hole_before(record.seq)
+                .or_else(|| (record.seq > head.seq + 1).then_some((head.seq + 1, record.seq))),
+            None => (record.seq > 0).then_some((0, record.seq)),
+        };
+        if let Some((from, to)) = hole {
+            return Err(ChainBreak::MoveUnverified {
+                seq: record.seq,
+                from,
+                to,
+            });
+        }
         if !self
-            .owners
+            .owners_at(record.seq)
             .iter()
             .any(|o| jig_pipeline::handshake::same_did(o, &opened.sender))
         {
             return Err(bad(format!(
-                "it is signed by {}, a key that is not the channel's creation-block owner; \
-                 owner key links are not yet followed",
+                "it is signed by {}, which is not an owner of the channel as of its place in \
+                 the chain",
                 opened.sender
             )));
         }
@@ -1053,13 +1368,89 @@ impl ChannelChain {
         block_cid: Option<&str>,
     ) -> Result<Step, ChainBreak> {
         let step = self.accept(record, block_cid)?;
-        if matches!(step, Step::Gap { .. }) {
+        if let Step::Gap { from, to } = step {
             self.head = Some(match self.head.take() {
-                Some(head) => head.after(record),
-                None => self.first_head(record),
+                // The run gone past, with the hashes it must connect.
+                Some(head) => {
+                    let prev = head.hash.clone();
+                    let mut next = head.after(record);
+                    if next.gaps.len() >= MAX_HEAD_GAPS {
+                        let dropped = next.gaps.remove(0);
+                        next.lose_owners_from(dropped.start);
+                    }
+                    next.gaps.push(HeadGap {
+                        start: from,
+                        from,
+                        to,
+                        prev,
+                        end: record.prev.clone(),
+                        links: Vec::new(),
+                    });
+                    next
+                }
+                // No head yet: the run from the channel's start, which
+                // connects from the genesis record's fixed `prev`.
+                None => {
+                    let mut first = self.first_head(record);
+                    first.gaps.push(HeadGap {
+                        start: from,
+                        from,
+                        to,
+                        prev: hex::encode(GENESIS_PREV),
+                        end: record.prev.clone(),
+                        links: Vec::new(),
+                    });
+                    first
+                }
             });
         }
         Ok(step)
+    }
+
+    /// [`Self::accept`] for a record taken without its block, where a chain
+    /// that holds the block would read it: the record is in the chain, but a
+    /// key link it may carry is not seen. It is kept as a run of unread
+    /// history, like one a live stream went past, and filled the same way
+    /// ([`Self::accept_block`] below the head); until then no move after it
+    /// is taken ([`ChainBreak::MoveUnverified`]).
+    pub fn accept_unverified(&mut self, record: &IngestRecord) -> Result<Step, ChainBreak> {
+        let step = self.accept(record, None)?;
+        if step == Step::Next {
+            self.mark_unread(record);
+        }
+        Ok(step)
+    }
+
+    /// Keep `record`, if the head is now at it, as unread history: a run of
+    /// its own, or the end of the run the record before it was read into.
+    fn mark_unread(&mut self, record: &IngestRecord) {
+        let hash = hex::encode(record.hash());
+        if let Some(head) = self.head.as_mut()
+            && head.seq == record.seq
+            && head.hash == hash
+        {
+            match head.gaps.last_mut() {
+                // The run the record before this one was read into.
+                Some(run) if run.to == record.seq && run.end == record.prev => {
+                    run.to = record.seq + 1;
+                    run.end = hash;
+                }
+                _ => {
+                    if head.gaps.len() >= MAX_HEAD_GAPS {
+                        let dropped = head.gaps.remove(0);
+                        head.lose_owners_from(dropped.start);
+                    }
+                    head.gaps.push(HeadGap {
+                        start: record.seq,
+                        from: record.seq,
+                        to: record.seq + 1,
+                        prev: record.prev.clone(),
+                        end: hash,
+                        links: Vec::new(),
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -1109,6 +1500,22 @@ mod tests {
     impl Seq {
         /// The same chain, signed from here on by a new key. Returns the
         /// key it signed with before.
+        /// [`Self::push`], for a block named by its real CID.
+        fn push_cid(&mut self, block_cid: &str, wall: u64) -> IngestRecord {
+            let seq = self.records.len() as u64;
+            let prev = self.records.last().map_or(GENESIS_PREV, IngestRecord::hash);
+            let record = RecordSigner {
+                channel_id: label_cid("bafyCreate"),
+                key: &self.key,
+                ingest_wall_ms: wall,
+                ingest_logical: 0,
+            }
+            .sign(seq, block_cid, prev)
+            .unwrap();
+            self.records.push(record.clone());
+            record
+        }
+
         fn rotate(&mut self) -> ed25519_dalek::SigningKey {
             std::mem::replace(&mut self.key, generate_signing_key())
         }
@@ -1183,12 +1590,726 @@ mod tests {
         )
     }
 
-    /// A chain that starts with no head (a new connection) takes a move as
-    /// its first delivery, holding the record to the sequencer the move
-    /// names, and keeps the move in the head it makes; and one told of the
-    /// moves its device verified holds a record past them to the new
-    /// sequencer, the move not delivered again. A first record by the
-    /// pinned sequencer is still a gap.
+    /// `new`'s `key-link` from `old` for the test channel (JEP-0005 rule 7b),
+    /// as a server delivers it: bundle and signature, base64, with its CID
+    /// and manifest.
+    fn key_link_block(
+        old: &ed25519_dalek::SigningKey,
+        new: &ed25519_dalek::SigningKey,
+    ) -> (String, String, String, jig_core::BlockManifest) {
+        use base64::Engine as _;
+        let channel: cid::Cid = label_cid("bafyCreate").parse().unwrap();
+        let link = jig_core::key_link::SignedKeyLink::sign(
+            old,
+            new,
+            jig_core::key_link::Audience::Channel {
+                channel_id: channel.to_bytes(),
+            },
+            1_700_000_000,
+        )
+        .unwrap();
+        let meta = jig_core::sequencer_move::KeyLinkBlock {
+            channel_id: label_cid("bafyCreate"),
+            link,
+        }
+        .to_metadata();
+        let block = crate::blocks::build_with_metadata(
+            &crate::Identity::from_signing_key(new.clone()),
+            jig_core::BlockKind::KeyLink,
+            jig_core::HlcTimestamp::now_wall(jig_core::Did::from_ed25519_pubkey(&[1; 32])),
+            serde_json::Value::Object(meta.into_iter().collect()),
+        );
+        let manifest = serde_json::from_slice(&block.manifest_bytes).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD;
+        (
+            b64.encode(block.canonical_bytes()),
+            b64.encode(&block.sender_sig),
+            block.cid(),
+            manifest,
+        )
+    }
+
+    /// A plain post into the test channel, as a server delivers it: bundle
+    /// and signature, base64, with its CID.
+    fn text_block(body: &str) -> (String, String, String) {
+        use base64::Engine as _;
+        let block = crate::blocks::build_with_metadata(
+            &crate::Identity::from_signing_key(generate_signing_key()),
+            jig_core::BlockKind::TextRender,
+            jig_core::HlcTimestamp::now_wall(jig_core::Did::from_ed25519_pubkey(&[1; 32])),
+            serde_json::json!({"channel_id": label_cid("bafyCreate"), "body": body}),
+        );
+        let b64 = base64::engine::general_purpose::STANDARD;
+        (
+            b64.encode(block.canonical_bytes()),
+            b64.encode(&block.sender_sig),
+            block.cid(),
+        )
+    }
+
+    /// One reading of "owner" (JEP-0005 rule 7b): the same chain, a creator
+    /// that linked its key and then moved the sequencer with the new key,
+    /// gives the same verdict through the client's chain and the server's
+    /// rights. With the link, the new key's move holds and the old key is no
+    /// owner; without it, the new key is no owner on either side.
+    #[test]
+    fn the_client_and_the_server_read_one_owner_across_a_key_link() {
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let (owner, rotated, new) = (
+            generate_signing_key(),
+            generate_signing_key(),
+            generate_signing_key(),
+        );
+        let mut server = Seq::new();
+        let old = server.did();
+        let create = server.push("bafyCreate", 10);
+        let (link_bundle, link_sig, link_cid, link_manifest) = key_link_block(&owner, &rotated);
+        let linked = server.push_cid(&link_cid, 20);
+        let (set_bundle, set_sig) = move_block(&server, &new, &rotated);
+        server.key = new.clone();
+        let set = server.push("set", 30);
+
+        // The server: the creator's rights folded from the same blocks.
+        let channel = jig_pipeline::persist::StoredChannel {
+            id: label_cid("bafyCreate"),
+            slug: "#team".into(),
+            visibility: "open".into(),
+            created_at: 0,
+            owner_did: did(&owner),
+            suite: "none".into(),
+            sequencer_did: old.clone(),
+            co_owners: Vec::new(),
+            tiering: jig_pipeline::persist::ChannelTiering::legacy("#team", "open", "none"),
+        };
+        let server_owner = |key: &ed25519_dalek::SigningKey, links: bool| {
+            let blocks = links
+                .then(|| (jig_core::BlockKind::KeyLink, link_manifest.clone()))
+                .into_iter();
+            jig_pipeline::roles::standing(&channel, &did(key), blocks).root
+        };
+        // The client: the same chain, told only of the creation block's owner.
+        let client = |links: bool| {
+            let mut chain = ChannelChain::new(&label_cid("bafyCreate"), &old, None)
+                .with_owners(vec![did(&owner)]);
+            assert_eq!(chain.accept(&create, None), Ok(Step::Next));
+            let step = if links {
+                chain.accept_block(&linked, None, &link_bundle, Some(&link_sig))
+            } else {
+                chain.accept(&linked, None)
+            };
+            assert_eq!(step, Ok(Step::Next));
+            chain
+        };
+
+        let mut with_link = client(true);
+        assert_eq!(with_link.owners_at(set.seq), [did(&rotated)]);
+        assert!(server_owner(&rotated, true) && !server_owner(&owner, true));
+        assert_eq!(
+            with_link.accept_block(&set, None, &set_bundle, Some(&set_sig)),
+            Ok(Step::Next),
+            "the rotated owner's move holds"
+        );
+        assert_eq!(with_link.moves().len(), 1);
+        // Kept with the head: a chain picked up from it reads the same owner.
+        let resumed = ChannelChain::new(&label_cid("bafyCreate"), &old, with_link.head().cloned())
+            .with_owners(vec![did(&owner)]);
+        assert_eq!(resumed.owners_at(set.seq + 1), [did(&rotated)]);
+
+        let mut without = client(false);
+        assert!(!server_owner(&rotated, false) && server_owner(&owner, false));
+        assert!(matches!(
+            without.accept_block(&set, None, &set_bundle, Some(&set_sig)),
+            Err(ChainBreak::BadMove { .. })
+        ));
+    }
+
+    /// A record taken without its block may be a key link (JEP-0005 rule
+    /// 7b): until its block is read, no move after it is taken, whoever
+    /// signed it, not even the owner the chain was given (rule 11a). Read,
+    /// the verdict follows the block: the old owner's move is refused, the
+    /// linked key's holds.
+    #[test]
+    fn a_move_after_a_record_read_without_its_block_waits_for_the_block() {
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let (owner, rotated, new) = (
+            generate_signing_key(),
+            generate_signing_key(),
+            generate_signing_key(),
+        );
+        let mut server = Seq::new();
+        let old = server.did();
+        let create = server.push("bafyCreate", 10);
+        let (link_bundle, link_sig, link_cid, _) = key_link_block(&owner, &rotated);
+        let linked = server.push_cid(&link_cid, 20);
+        let by_old = move_block(&server, &new, &owner);
+        let by_rotated = move_block(&server, &new, &rotated);
+        server.key = new.clone();
+        let set = server.push("set", 30);
+        let unread = || {
+            let mut chain = ChannelChain::new(&label_cid("bafyCreate"), &old, None)
+                .with_owners(vec![did(&owner)]);
+            assert_eq!(chain.accept(&create, None), Ok(Step::Next));
+            assert_eq!(chain.accept_unverified(&linked), Ok(Step::Next));
+            chain
+        };
+        let hole = Err(ChainBreak::MoveUnverified {
+            seq: set.seq,
+            from: linked.seq,
+            to: set.seq,
+        });
+
+        for (bundle, sig, holds) in [(&by_old, "old", false), (&by_rotated, "rotated", true)]
+            .map(|((b, s), who, holds)| (b.clone(), s.clone(), (who, holds)))
+        {
+            let mut chain = unread();
+            // Before the block: not taken, the head where it was.
+            assert_eq!(chain.accept_block(&set, None, &bundle, Some(&sig)), hole);
+            assert_eq!(chain.head().unwrap().seq, linked.seq);
+            assert!(chain.moves().is_empty());
+            // Kept with the head: a chain picked up from it waits too.
+            let mut resumed =
+                ChannelChain::new(&label_cid("bafyCreate"), &old, chain.head().cloned())
+                    .with_owners(vec![did(&owner)]);
+            assert_eq!(resumed.accept_block(&set, None, &bundle, Some(&sig)), hole);
+            // Read: the link is in, and the verdict is the block's.
+            assert_eq!(
+                chain.accept_block(&linked, Some(&link_cid), &link_bundle, Some(&link_sig)),
+                Ok(Step::Behind)
+            );
+            assert_eq!(chain.owners_at(set.seq), [did(&rotated)]);
+            let got = chain.accept_block(&set, None, &bundle, Some(&sig));
+            match holds {
+                (_, true) => assert_eq!(got, Ok(Step::Next)),
+                (who, false) => assert!(
+                    matches!(got, Err(ChainBreak::BadMove { .. })),
+                    "the {who} owner's move after its link: {got:?}"
+                ),
+            }
+        }
+    }
+
+    /// A key link delivered without a signature that verifies is not read:
+    /// its record is in the chain as unread history, and no move after it is
+    /// taken, not even the owner's the chain was given (JEP-0005 rules 7b and
+    /// 11a), live or not.
+    #[test]
+    fn a_key_link_delivered_unsigned_is_unread_history() {
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let (owner, rotated, new) = (
+            generate_signing_key(),
+            generate_signing_key(),
+            generate_signing_key(),
+        );
+        let mut server = Seq::new();
+        let old = server.did();
+        let create = server.push("bafyCreate", 10);
+        let (link_bundle, link_sig, link_cid, _) = key_link_block(&owner, &rotated);
+        let linked = server.push_cid(&link_cid, 20);
+        let (bundle, sig) = move_block(&server, &new, &owner);
+        server.key = new.clone();
+        let set = server.push("set", 30);
+        let hole = Err(ChainBreak::MoveUnverified {
+            seq: set.seq,
+            from: linked.seq,
+            to: set.seq,
+        });
+        for live in [false, true] {
+            let mut chain = ChannelChain::new(&label_cid("bafyCreate"), &old, None)
+                .with_owners(vec![did(&owner)]);
+            assert_eq!(chain.accept(&create, None), Ok(Step::Next));
+            let step = match live {
+                false => chain.accept_block(&linked, Some(&link_cid), &link_bundle, None),
+                true => chain.accept_block_live(&linked, Some(&link_cid), &link_bundle, None),
+            };
+            assert_eq!(step, Ok(Step::Next));
+            assert_eq!(chain.accept_block(&set, None, &bundle, Some(&sig)), hole);
+            assert!(chain.moves().is_empty());
+            // Read with its signature, the link holds and the old owner's
+            // move is refused.
+            assert_eq!(
+                chain.accept_block(&linked, Some(&link_cid), &link_bundle, Some(&link_sig)),
+                Ok(Step::Behind)
+            );
+            assert_eq!(chain.owners_at(set.seq), [did(&rotated)]);
+            assert!(matches!(
+                chain.accept_block(&set, None, &bundle, Some(&sig)),
+                Err(ChainBreak::BadMove { .. })
+            ));
+        }
+    }
+
+    /// A block of another kind delivered unsigned (one from before signed
+    /// delivery) is read: its CID fixes its kind, so it is no key link, and
+    /// a move after it is judged, live or not, and also when it fills a
+    /// live gap below the move.
+    #[test]
+    fn an_unsigned_block_of_another_kind_does_not_hold_a_move() {
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let (owner, new) = (generate_signing_key(), generate_signing_key());
+        let mut server = Seq::new();
+        let old = server.did();
+        let create = server.push("bafyCreate", 10);
+        let (b1_bundle, _, b1_cid) = text_block("b1");
+        let b1 = server.push_cid(&b1_cid, 20);
+        let (bundle, sig) = move_block(&server, &new, &owner);
+        server.key = new.clone();
+        let set = server.push("set", 30);
+        let start = || {
+            let mut chain = ChannelChain::new(&label_cid("bafyCreate"), &old, None)
+                .with_owners(vec![did(&owner)]);
+            assert_eq!(chain.accept(&create, None), Ok(Step::Next));
+            chain
+        };
+        for live in [false, true] {
+            let mut chain = start();
+            let step = match live {
+                false => chain.accept_block(&b1, Some(&b1_cid), &b1_bundle, None),
+                true => chain.accept_block_live(&b1, Some(&b1_cid), &b1_bundle, None),
+            };
+            assert_eq!(step, Ok(Step::Next));
+            assert!(chain.head().unwrap().gaps.is_empty());
+            assert_eq!(
+                chain.accept_block(&set, None, &bundle, Some(&sig)),
+                Ok(Step::Next)
+            );
+        }
+        // Skipped live, then filled in unsigned: the gap closes.
+        let mut server = Seq::new();
+        let old = server.did();
+        let create = server.push("bafyCreate", 10);
+        let b1 = server.push_cid(&b1_cid, 20);
+        let b2 = server.push("b2", 25);
+        let (bundle, sig) = move_block(&server, &new, &owner);
+        server.key = new.clone();
+        let set = server.push("set", 30);
+        let mut chain =
+            ChannelChain::new(&label_cid("bafyCreate"), &old, None).with_owners(vec![did(&owner)]);
+        assert_eq!(chain.accept_live(&create, None), Ok(Step::Next));
+        assert_eq!(
+            chain.accept_live(&b2, None),
+            Ok(Step::Gap { from: 1, to: 2 })
+        );
+        assert_eq!(
+            chain.accept_block(&b1, Some(&b1_cid), &b1_bundle, None),
+            Ok(Step::Behind)
+        );
+        assert!(chain.head().unwrap().gaps.is_empty());
+        assert_eq!(
+            chain.accept_block_live(&set, None, &bundle, Some(&sig)),
+            Ok(Step::Next)
+        );
+    }
+
+    /// A move the head already holds, read again below it to fill the run it
+    /// sits in, keeps what the read filled in: the run closes and stays
+    /// closed, here and in a head picked up from this one.
+    #[test]
+    fn a_held_move_read_into_its_run_keeps_the_run_filled() {
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let (owner, new) = (generate_signing_key(), generate_signing_key());
+        let mut server = Seq::new();
+        let old = server.did();
+        let create = server.push("bafyCreate", 10);
+        let (b1_bundle, b1_sig, b1_cid) = text_block("b1");
+        let b1 = server.push_cid(&b1_cid, 20);
+        let (bundle, sig) = move_block(&server, &new, &owner);
+        let set_cid = crate::open::open(&crate::DeliveredBlock {
+            bundle_b64: bundle.clone(),
+            sig_b64: Some(sig.clone()),
+            receipts: Vec::new(),
+            delivery_cid: String::new(),
+            ingest: None,
+        })
+        .unwrap()
+        .cid;
+        server.key = new.clone();
+        let set = server.push_cid(&set_cid, 30);
+        let b3 = server.push("b3", 40);
+        let held = vec![HeadMove {
+            seq: set.seq,
+            sequencer: did(&new),
+        }];
+        let mut chain = ChannelChain::new(&label_cid("bafyCreate"), &old, None)
+            .with_owners(vec![did(&owner)])
+            .with_moves(held);
+        assert_eq!(chain.accept_live(&create, None), Ok(Step::Next));
+        assert_eq!(
+            chain.accept_live(&b3, None),
+            Ok(Step::Gap { from: 1, to: 3 })
+        );
+        assert_eq!(
+            chain.accept_block(&b1, Some(&b1_cid), &b1_bundle, Some(&b1_sig)),
+            Ok(Step::Behind)
+        );
+        assert_eq!(
+            chain.accept_block(&set, None, &bundle, Some(&sig)),
+            Ok(Step::Behind)
+        );
+        assert!(chain.head().unwrap().gaps.is_empty());
+        assert_eq!(chain.moves().len(), 1);
+        let resumed = ChannelChain::new(&label_cid("bafyCreate"), &old, chain.head().cloned());
+        assert!(resumed.head().unwrap().gaps.is_empty());
+    }
+
+    /// A key link delivered unsigned right after a live gap is unread too:
+    /// filling the gap below it does not make it read.
+    #[test]
+    fn an_unsigned_key_link_past_a_live_gap_stays_unread_when_the_gap_fills() {
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let (owner, rotated, new) = (
+            generate_signing_key(),
+            generate_signing_key(),
+            generate_signing_key(),
+        );
+        let mut server = Seq::new();
+        let old = server.did();
+        let create = server.push("bafyCreate", 10);
+        let (b1_bundle, b1_sig, b1_cid) = text_block("b1");
+        let b1 = server.push_cid(&b1_cid, 20);
+        let (link_bundle, _, link_cid, _) = key_link_block(&owner, &rotated);
+        let linked = server.push_cid(&link_cid, 25);
+        let (bundle, sig) = move_block(&server, &new, &owner);
+        server.key = new.clone();
+        let set = server.push("set", 30);
+        let mut chain =
+            ChannelChain::new(&label_cid("bafyCreate"), &old, None).with_owners(vec![did(&owner)]);
+        assert_eq!(chain.accept_live(&create, None), Ok(Step::Next));
+        assert_eq!(
+            chain.accept_block_live(&linked, Some(&link_cid), &link_bundle, None),
+            Ok(Step::Gap { from: 1, to: 2 })
+        );
+        assert_eq!(
+            chain.accept_block(&b1, None, &b1_bundle, Some(&b1_sig)),
+            Ok(Step::Behind)
+        );
+        assert_eq!(
+            chain.accept_block_live(&set, None, &bundle, Some(&sig)),
+            Err(ChainBreak::MoveUnverified {
+                seq: set.seq,
+                from: linked.seq,
+                to: set.seq
+            })
+        );
+        assert!(chain.moves().is_empty());
+    }
+
+    /// Owner history a chain lost stays lost as the head moves on, and
+    /// across a head saved and picked up again: no move after it is taken.
+    #[test]
+    fn owner_history_lost_stays_lost_past_later_records() {
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let (owner, new) = (generate_signing_key(), generate_signing_key());
+        let mut server = Seq::new();
+        let old = server.did();
+        let create = server.push("bafyCreate", 10);
+        let b1 = server.push("b1", 20);
+        let b2 = server.push("b2", 25);
+        let (bundle, sig) = move_block(&server, &new, &owner);
+        server.key = new.clone();
+        let set = server.push("set", 30);
+        let mut chain =
+            ChannelChain::new(&label_cid("bafyCreate"), &old, None).with_owners(vec![did(&owner)]);
+        assert_eq!(chain.accept(&create, None), Ok(Step::Next));
+        assert_eq!(chain.accept(&b1, None), Ok(Step::Next));
+        let mut lost = chain.head().cloned().unwrap();
+        lost.owners_unknown_from = Some(b1.seq);
+        let resume = |head: Option<ChainHead>| {
+            ChannelChain::new(&label_cid("bafyCreate"), &old, head).with_owners(vec![did(&owner)])
+        };
+        let mut chain = resume(Some(lost));
+        assert_eq!(chain.accept_live(&b2, None), Ok(Step::Next));
+        assert_eq!(chain.head().unwrap().owners_unknown_from, Some(b1.seq));
+        let hole = Err(ChainBreak::MoveUnverified {
+            seq: set.seq,
+            from: b1.seq,
+            to: b1.seq,
+        });
+        assert_eq!(
+            chain.accept_block_live(&set, None, &bundle, Some(&sig)),
+            hole
+        );
+        let mut resumed = resume(chain.head().cloned());
+        assert_eq!(resumed.accept_block(&set, None, &bundle, Some(&sig)), hole);
+        assert!(resumed.moves().is_empty());
+    }
+
+    /// A move delivered right after a live gap is not taken: the gap may
+    /// hold a key link (JEP-0005 rules 7b and 11a). Once the gap is read in
+    /// order, it is.
+    #[test]
+    fn a_move_after_a_live_gap_is_not_taken_until_the_gap_is_filled() {
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let (owner, new) = (generate_signing_key(), generate_signing_key());
+        let mut server = Seq::new();
+        let old = server.did();
+        let create = server.push("bafyCreate", 10);
+        let (b1_bundle, b1_sig, b1_cid) = text_block("b1");
+        let b1 = server.push_cid(&b1_cid, 20);
+        let b2 = server.push("b2", 25);
+        let (bundle, sig) = move_block(&server, &new, &owner);
+        server.key = new.clone();
+        let set = server.push("set", 30);
+        let mut chain =
+            ChannelChain::new(&label_cid("bafyCreate"), &old, None).with_owners(vec![did(&owner)]);
+        assert_eq!(chain.accept_live(&create, None), Ok(Step::Next));
+        assert_eq!(
+            chain.accept_live(&b2, None),
+            Ok(Step::Gap { from: 1, to: 2 })
+        );
+        assert_eq!(
+            chain.accept_block_live(&set, None, &bundle, Some(&sig)),
+            Err(ChainBreak::MoveUnverified {
+                seq: set.seq,
+                from: 1,
+                to: 2
+            })
+        );
+        assert!(chain.moves().is_empty());
+        // Read without its block, b1 may be a key link: still not taken.
+        assert_eq!(chain.accept(&b1, None), Ok(Step::Behind));
+        assert!(matches!(
+            chain.accept_block_live(&set, None, &bundle, Some(&sig)),
+            Err(ChainBreak::MoveUnverified { .. })
+        ));
+        assert_eq!(
+            chain.accept_block(&b1, None, &b1_bundle, Some(&b1_sig)),
+            Ok(Step::Behind)
+        );
+        assert_eq!(
+            chain.accept_block_live(&set, None, &bundle, Some(&sig)),
+            Ok(Step::Next)
+        );
+        assert_eq!(chain.moves().len(), 1);
+    }
+
+    /// A key link the live stream went past (JEP-0005 rule 7b): filled in
+    /// later, it is kept once the run it sits in connects, in order, from
+    /// the record held before the run to the record after it, and then the
+    /// linked key's move holds. Filled in out of order, or from a run that
+    /// does not meet the record after it, it is kept nowhere.
+    #[test]
+    fn a_key_link_filled_in_below_the_head_counts_once_its_run_connects() {
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let (owner, rotated, new) = (
+            generate_signing_key(),
+            generate_signing_key(),
+            generate_signing_key(),
+        );
+        let mut server = Seq::new();
+        let old = server.did();
+        let create = server.push("bafyCreate", 10);
+        let (b1_bundle, b1_sig, b1_cid) = text_block("b1");
+        let b1 = server.push_cid(&b1_cid, 20);
+        let (link_bundle, link_sig, link_cid, _) = key_link_block(&owner, &rotated);
+        let linked = server.push_cid(&link_cid, 30);
+        let b3 = server.push("b3", 40);
+        let (set_bundle, set_sig) = move_block(&server, &new, &rotated);
+        let old_key = std::mem::replace(&mut server.key, new.clone());
+        let set = server.push("set", 50);
+        let live = || {
+            let mut chain = ChannelChain::new(&label_cid("bafyCreate"), &old, None)
+                .with_owners(vec![did(&owner)]);
+            assert_eq!(chain.accept(&create, None), Ok(Step::Next));
+            assert_eq!(
+                chain.accept_live(&b3, None),
+                Ok(Step::Gap { from: 1, to: 3 })
+            );
+            chain
+        };
+
+        // In order: the run connects, and the link counts from its seq.
+        let mut chain = live();
+        assert_eq!(
+            chain.accept_block(&b1, None, &b1_bundle, Some(&b1_sig)),
+            Ok(Step::Behind)
+        );
+        assert_eq!(
+            chain.accept_block(&linked, None, &link_bundle, Some(&link_sig)),
+            Ok(Step::Behind)
+        );
+        assert_eq!(chain.owners_at(set.seq), [did(&rotated)]);
+        assert_eq!(
+            chain.accept_block_live(&set, None, &set_bundle, Some(&set_sig)),
+            Ok(Step::Next),
+            "the linked key's move holds"
+        );
+        // Kept with the head.
+        let resumed = ChannelChain::new(&label_cid("bafyCreate"), &old, chain.head().cloned())
+            .with_owners(vec![did(&owner)]);
+        assert_eq!(resumed.owners_at(set.seq + 1), [did(&rotated)]);
+
+        // Out of order: the link does not connect, and counts for nothing.
+        let mut early = live();
+        assert_eq!(
+            early.accept_block(&linked, None, &link_bundle, Some(&link_sig)),
+            Ok(Step::Behind)
+        );
+        assert_eq!(early.owners_at(set.seq), [did(&owner)]);
+        // Its run is still unread, so the move is not judged at all.
+        assert!(matches!(
+            early.accept_block_live(&set, None, &set_bundle, Some(&set_sig)),
+            Err(ChainBreak::MoveUnverified { .. })
+        ));
+
+        // A run that does not meet the record after it: the sequencer's own
+        // other record 2, with the link, on top of record 1. It connects from
+        // below, but not to record 3, so the run and its link are dropped.
+        let mut forked = live();
+        assert_eq!(
+            forked.accept_block(&b1, None, &b1_bundle, Some(&b1_sig)),
+            Ok(Step::Behind)
+        );
+        let other = Seq {
+            key: old_key,
+            records: vec![create.clone(), b1.clone()],
+        }
+        .push_cid(&link_cid, 31);
+        assert_ne!(other.hash(), linked.hash());
+        assert_eq!(
+            forked.accept_block(&other, None, &link_bundle, Some(&link_sig)),
+            Ok(Step::Behind)
+        );
+        assert_eq!(forked.owners_at(set.seq), [did(&owner)]);
+        assert!(forked.head().unwrap().gaps.is_empty());
+    }
+
+    /// The run filled in below the head holds across the edges: a live
+    /// stream's first record past the start, anchored at the genesis
+    /// `prev`; a head saved and resumed with a run half filled; and a record
+    /// at a seq already connected, which keeps nothing by it.
+    #[test]
+    fn a_filled_in_run_holds_from_the_start_across_a_resume_and_once_per_record() {
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let (owner, rotated) = (generate_signing_key(), generate_signing_key());
+        let mut server = Seq::new();
+        let old = server.did();
+        let create = server.push("bafyCreate", 10);
+        let (b1_bundle, b1_sig, b1_cid) = text_block("b1");
+        let b1 = server.push_cid(&b1_cid, 20);
+        let (link_bundle, link_sig, link_cid, _) = key_link_block(&owner, &rotated);
+        let linked = server.push_cid(&link_cid, 30);
+        let b3 = server.push("b3", 40);
+        let fresh = |head: Option<ChainHead>| {
+            ChannelChain::new(&label_cid("bafyCreate"), &old, head).with_owners(vec![did(&owner)])
+        };
+
+        // A live stream's first record is b3: the run 0..3 connects from
+        // the genesis record, and the link in it counts.
+        let mut chain = fresh(None);
+        assert_eq!(
+            chain.accept_live(&b3, None),
+            Ok(Step::Gap { from: 0, to: 3 })
+        );
+        assert_eq!(chain.accept(&create, None), Ok(Step::Behind));
+        // Saved and resumed with the run half filled.
+        let mut chain = fresh(chain.head().cloned());
+        assert_eq!(
+            chain.accept_block(&b1, None, &b1_bundle, Some(&b1_sig)),
+            Ok(Step::Behind)
+        );
+        assert_eq!(
+            chain.accept_block(&linked, None, &link_bundle, Some(&link_sig)),
+            Ok(Step::Behind)
+        );
+        assert_eq!(chain.owners_at(b3.seq + 1), [did(&rotated)]);
+
+        // Another record 1, carrying the link, after the real record 1
+        // connected: it is not the record that connected, and keeps nothing.
+        let mut once = fresh(None);
+        once.accept_live(&b3, None).unwrap();
+        once.accept(&create, None).unwrap();
+        once.accept_block(&b1, None, &b1_bundle, Some(&b1_sig))
+            .unwrap();
+        let stranger = generate_signing_key();
+        let (other_bundle, other_sig, other_cid, _) = key_link_block(&owner, &stranger);
+        let other_b1 = Seq {
+            key: server.key.clone(),
+            records: vec![create.clone()],
+        }
+        .push_cid(&other_cid, 21);
+        assert_eq!(
+            once.accept_block(&other_b1, None, &other_bundle, Some(&other_sig)),
+            Ok(Step::Behind)
+        );
+        // Read without its block, the real record 2 fills nothing: it may
+        // be a key link. With it, the run completes, and only its own link
+        // is in: nothing the other record 1 carried.
+        assert_eq!(once.accept(&linked, None), Ok(Step::Behind));
+        assert_eq!(once.head().unwrap().gaps.len(), 1);
+        assert_eq!(
+            once.accept_block(&linked, None, &link_bundle, Some(&link_sig)),
+            Ok(Step::Behind)
+        );
+        assert!(once.head().unwrap().gaps.is_empty());
+        assert_eq!(once.owners_at(b3.seq + 1), [did(&rotated)]);
+    }
+
+    /// The runs a head keeps open are capped ([`MAX_HEAD_GAPS`]): past it the
+    /// oldest goes, and a run filled into it afterwards connects nothing and
+    /// is no fork; its key link counts for nothing.
+    #[test]
+    fn a_head_keeps_at_most_max_head_gaps_runs() {
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let (owner, rotated) = (generate_signing_key(), generate_signing_key());
+        let mut server = Seq::new();
+        let old = server.did();
+        let create = server.push("bafyCreate", 10);
+        let (link_bundle, link_sig, link_cid, _) = key_link_block(&owner, &rotated);
+        let linked = server.push_cid(&link_cid, 20);
+        let mut chain =
+            ChannelChain::new(&label_cid("bafyCreate"), &old, None).with_owners(vec![did(&owner)]);
+        assert_eq!(chain.accept(&create, None), Ok(Step::Next));
+        // One gap past the link, then MAX_HEAD_GAPS more, each skipping one.
+        for i in 0..=MAX_HEAD_GAPS {
+            server.push(&format!("skipped {i}"), 30 + 2 * i as u64);
+            let ahead = server.push(&format!("ahead {i}"), 31 + 2 * i as u64);
+            assert!(matches!(
+                chain.accept_live(&ahead, None),
+                Ok(Step::Gap { .. })
+            ));
+        }
+        let head = chain.head().unwrap();
+        assert_eq!(head.gaps.len(), MAX_HEAD_GAPS);
+        assert!(
+            head.gaps.iter().all(|g| g.from > linked.seq),
+            "the oldest went"
+        );
+        // Filled into the dropped run: behind, no fork, and no owner moved.
+        assert_eq!(
+            chain.accept_block(&linked, None, &link_bundle, Some(&link_sig)),
+            Ok(Step::Behind)
+        );
+        assert_eq!(chain.owners_at(u64::MAX), [did(&owner)]);
+    }
+
+    /// A chain that starts with no head (a new connection) does not take a
+    /// move as its first delivery: nothing before it is read, so who may move
+    /// the channel is not known there (JEP-0005 rules 7b and 11a). One told
+    /// of the moves its device verified holds a record past them to the new
+    /// sequencer, the move not delivered again. A first record by the pinned
+    /// sequencer is still a gap.
     #[test]
     fn a_chain_with_no_head_holds_a_record_past_a_move_to_the_new_sequencer() {
         let mut server = Seq::new();
@@ -1216,10 +2337,14 @@ mod tests {
         let mut chain = fresh();
         assert_eq!(
             chain.accept_block_live(&set, None, &bundle, Some(&sig)),
-            Ok(Step::Gap { from: 0, to: 2 })
+            Err(ChainBreak::MoveUnverified {
+                seq: 2,
+                from: 0,
+                to: 2
+            })
         );
-        assert_eq!(chain.moves(), moved);
-        assert_eq!(chain.accept_live(&after, None), Ok(Step::Next));
+        assert!(chain.moves().is_empty());
+        assert!(chain.head().is_none());
 
         // A move that does not verify leaves nothing behind.
         let mut refused = fresh();
@@ -1322,9 +2447,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(refused, ChainBreak::BadMove { .. }));
         assert!(
-            refused
-                .to_string()
-                .contains("not the channel's creation-block owner"),
+            refused.to_string().contains("not an owner of the channel"),
             "{refused}"
         );
         assert!(matches!(

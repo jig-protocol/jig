@@ -783,6 +783,41 @@ impl Client {
                                         });
                                     }
                                     Ok(_) => {}
+                                    // A move after history this session has
+                                    // not read (JEP-0005 rules 7b and 11a):
+                                    // not taken, and not a contradiction. The
+                                    // unread run and the move are left for
+                                    // history to fill, and this session reads
+                                    // no further, since what follows is the
+                                    // new sequencer's.
+                                    Err(crate::chain::ChainBreak::MoveUnverified {
+                                        seq,
+                                        from,
+                                        to,
+                                    }) => {
+                                        tracing::warn!(
+                                            channel = %record.channel_id,
+                                            seq,
+                                            from,
+                                            to,
+                                            "a sequencer move after history this session has \
+                                             not read; read it from history first"
+                                        );
+                                        let mut gaps = lock_gaps(&gaps_for_reader);
+                                        if from < to {
+                                            gaps.push(ChainGap {
+                                                channel_id: record.channel_id.clone(),
+                                                from,
+                                                to,
+                                            });
+                                        }
+                                        gaps.push(ChainGap {
+                                            channel_id: record.channel_id.clone(),
+                                            from: seq,
+                                            to: seq + 1,
+                                        });
+                                        break;
+                                    }
                                     Err(chain_break) => {
                                         let proof = chain.proof(record, &chain_break).map(|p| {
                                             Box::new(crate::evidence::Proof::Chain(Box::new(p)))
