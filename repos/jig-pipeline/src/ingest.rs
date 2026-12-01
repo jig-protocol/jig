@@ -6299,6 +6299,21 @@ mod tests {
         )
         .await;
         assert!(retired.is_err(), "the creator's old key: {retired:?}");
+        // A sequencer move is judged by these rights, read over the whole
+        // chain this server holds (JEP-0005 rule 11a): the old key is no
+        // owner, so it moves nothing. No hole in owner history is possible
+        // here, unlike a reader's ([`jig_client`'s `MoveUnverified`]).
+        let row = ctx.store.get_channel_by_id(&chan).unwrap().unwrap();
+        assert!(
+            !crate::roles::rights_at_channel(&ctx.store, &row, &owner.did, crate::roles::NEXT)
+                .unwrap()
+                .owner
+        );
+        assert!(
+            crate::roles::rights_at_channel(&ctx.store, &row, &owner2.did, crate::roles::NEXT)
+                .unwrap()
+                .owner
+        );
         let remove = plain(
             &ctx,
             &admin2,
