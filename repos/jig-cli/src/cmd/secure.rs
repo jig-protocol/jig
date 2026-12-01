@@ -162,6 +162,11 @@ pub struct ChannelInfo {
     /// The owner's signed offer, for a channel the server carries.
     #[serde(default)]
     pub share: Option<String>,
+    /// The owner's key links beside `share`, when the owner changed its key
+    /// after it created the channel (base64, oldest first). Checked, never
+    /// trusted ([`prove_carried`]).
+    #[serde(default)]
+    pub share_key_links: Vec<String>,
     /// The channel's tier (JEP-0014), or `frozen`, as the listing says.
     /// Absent from servers before tiers. Unsigned: shown, never trusted.
     #[serde(default)]
@@ -208,7 +213,7 @@ pub async fn connect_pinned(server: &str, identity: Identity) -> Result<Client> 
             .server(server)
             .map(|p| p.links.clone())
             .unwrap_or_default(),
-        carried: pins.carried(server),
+        carried: pins.carried_signers(server),
     };
     let client = Client::connect_with_options(server, identity, options)
         .await
@@ -224,6 +229,16 @@ pub async fn connect_pinned(server: &str, identity: Identity) -> Result<Client> 
         crate::cmd::trust::check_manifest(client.identity(), server, welcome).await?;
     }
     Ok(client)
+}
+
+/// A key-package request a custodian holds for our decision (JEP-0005
+/// rule 21c), as it lists it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct HeldRequest {
+    pub request_id_hex: String,
+    pub requester: String,
+    pub channel_id: String,
+    pub held_at: i64,
 }
 
 /// A reachability record as a server serves it.
@@ -412,7 +427,8 @@ fn continues(chain: &mut ChannelChain, page: &[DeliveredBlock]) -> Result<(), St
 
 /// Who may sign `channel_id`'s records on `server`, for [`ChannelChain`]: a
 /// channel the server carries for its owner is held to the owner, the DID
-/// its pin proved (`Pins::anchor_channel`), as `jig read` holds it, never
+/// its pin proved (`Pins::anchor_channel`), and the DIDs the owner's key
+/// links lead from (`Pins::carried_signers`), as `jig read` holds it, never
 /// to the server. Any other channel is held to the server's DIDs along the
 /// key links pinned for it, or to the record's own signer when nothing is
 /// pinned.
@@ -422,8 +438,8 @@ fn sequencers_for(
     channel_id: &str,
     record_sequencer: &str,
 ) -> Vec<String> {
-    if let Some(owner) = pins.and_then(|p| p.carried(server).remove(channel_id)) {
-        return vec![owner];
+    if let Some(signers) = pins.and_then(|p| p.carried_signers(server).remove(channel_id)) {
+        return signers;
     }
     let pinned = pins
         .and_then(|p| p.server(server).map(|s| s.sequencers()))
@@ -923,15 +939,16 @@ impl Secure {
                 sequencer,
                 &ours,
                 info.share.as_deref(),
+                &info.share_key_links,
             )?),
             None => None,
         };
-        if pins.anchor_channel(&self.server, &info.slug, &info.id, owner.as_deref())? {
+        if pins.anchor_carried(&self.server, &info.slug, &info.id, owner.as_ref())? {
             eprintln!(
                 "note: {} is now carried here for {}, which orders it; its history is checked \
                  against that server's records from now on",
                 info.slug,
-                owner.as_deref().unwrap_or_default()
+                owner.as_ref().map(|o| o.did.as_str()).unwrap_or_default()
             );
         }
         Ok(())
@@ -974,29 +991,38 @@ impl Secure {
             .server(&self.server)
             .map(|p| p.sequencers())
             .unwrap_or_default();
-        let carried = names_another_server(&ours, &info.sequencer);
-        let orders = if carried {
-            vec![info.sequencer.clone()]
-        } else {
-            ours.clone()
-        };
-        let mut proven =
-            prove_channel_ordered_by(&info.slug, &info.id, &served.bundle_b64, &sig, &orders)?;
         // Which server orders it is part of what is pinned: a carried channel
         // may share its slug with one of this server's own (#388), and only
         // a channel of the same orderer can replace it. The owner is taken
-        // only as its signed offer proves ([`Self::anchor`] does the same).
-        if carried {
-            proven.sequencer = Some(prove_carried(
+        // only as its signed offer proves ([`Self::anchor`] does the same),
+        // and the creation block may name it under a DID its key links lead
+        // from (#375).
+        let owner = if names_another_server(&ours, &info.sequencer) {
+            Some(prove_carried(
                 &self.server,
                 &info.slug,
                 &info.id,
                 &info.sequencer,
                 &ours,
                 info.share.as_deref(),
-            )?);
-        }
+                &info.share_key_links,
+            )?)
+        } else {
+            None
+        };
+        let orders = match &owner {
+            Some(owner) => jig_client::pins::dids_along(&owner.links, &owner.did),
+            None => ours.clone(),
+        };
+        let mut proven =
+            prove_channel_ordered_by(&info.slug, &info.id, &served.bundle_b64, &sig, &orders)?;
+        proven.sequencer = owner.as_ref().map(|o| o.did.clone());
         let pinned = pins.check_channel(&self.server, &info.slug, proven)?;
+        if let Some(owner) = &owner
+            && pinned.sequencer.as_deref() == Some(owner.did.as_str())
+        {
+            pins.keep_carried_links(&self.server, &info.id, &owner.links)?;
+        }
         if let Some(owner) = &pinned.sequencer {
             eprintln!(
                 "note: {} is now carried here for {owner}, which orders it; its history is \
@@ -1573,6 +1599,122 @@ impl Secure {
             }
         })?;
         Ok(deleted)
+    }
+
+    /// Keep our release policy on this server (JEP-0005 rule 21b): it
+    /// releases our key packages to `release_to`, or to anyone with
+    /// `release_any`, and holds every other request for our decision. Its
+    /// `seq` is the clock, so a later policy from any device replaces it.
+    /// If the server keeps one at that `seq` or later (two runs in one
+    /// second, or a device whose clock is behind), it is signed once more
+    /// just past the kept one: the policy set last is the one that holds.
+    /// The `seq` kept.
+    pub async fn put_release_policy(
+        &self,
+        release_to: Vec<String>,
+        release_any: bool,
+    ) -> Result<u64> {
+        let server_did = self.server_did().await?;
+        let now = chrono::Utc::now().timestamp();
+        let mut seq = u64::try_from(now).unwrap_or(0);
+        let answer = self
+            .send_release_policy(&server_did, seq, now, &release_to, release_any)
+            .await?;
+        if answer.stored {
+            return Ok(answer.seq);
+        }
+        seq = answer.seq.saturating_add(1);
+        let answer = self
+            .send_release_policy(&server_did, seq, now, &release_to, release_any)
+            .await?;
+        if !answer.stored {
+            anyhow::bail!(
+                "{} kept a later policy (seq {}), not this one (seq {seq}): another device \
+                 set one meanwhile; run this again to replace it",
+                self.server,
+                answer.seq
+            );
+        }
+        Ok(answer.seq)
+    }
+
+    async fn send_release_policy(
+        &self,
+        server_did: &str,
+        seq: u64,
+        now: i64,
+        release_to: &[String],
+        release_any: bool,
+    ) -> Result<StoredPolicy> {
+        let policy = self.identity.sign_release_policy(
+            server_did,
+            seq,
+            now,
+            release_to.to_vec(),
+            release_any,
+        );
+        let url = format!("{}/api/v1/custody/{}/policy", self.base, policy.did);
+        let resp = crate::cmd::trust::http(&self.base, std::time::Duration::from_secs(15))
+            .await?
+            .put(&url)
+            .json(&serde_json::json!({"policy_b64": STANDARD.encode(&policy.envelope)}))
+            .send()
+            .await
+            .with_context(|| format!("PUT {url}"))?;
+        if !resp.status().is_success() {
+            return Err(Self::refusal(resp).await.into());
+        }
+        limits::json_capped(resp, limits::MAX_DOCUMENT_BYTES)
+            .await
+            .with_context(|| format!("reading {url}"))
+    }
+
+    /// The key-package requests this server holds for our decision
+    /// (JEP-0005 rule 21c), oldest first.
+    pub async fn held_requests(&self) -> Result<Vec<HeldRequest>> {
+        #[derive(Deserialize)]
+        struct Held {
+            held: Vec<HeldRequest>,
+        }
+        let did = self.session.did().to_string();
+        let held: Held = self
+            .get_json(&format!("/api/v1/custody/{did}/requests?state=held"))
+            .await?;
+        Ok(held.held)
+    }
+
+    /// Approve or refuse the request `request_id_hex` this server holds for
+    /// us (JEP-0005 rule 21c). An approval lets that requester's next request
+    /// for the same channel through, once, within a day.
+    pub async fn decide_held(&self, request_id_hex: &str, approve: bool) -> Result<()> {
+        let request_id: [u8; 32] = hex::decode(request_id_hex)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .with_context(|| format!("`{request_id_hex}` is not a request id (64 hex digits)"))?;
+        let server_did = self.server_did().await?;
+        let decision = self.identity.sign_kp_decision(
+            &server_did,
+            request_id,
+            approve,
+            chrono::Utc::now().timestamp(),
+        );
+        let url = format!(
+            "{}/api/v1/custody/{}/requests/{}/decision",
+            self.base,
+            decision.did,
+            hex::encode(request_id)
+        );
+        let resp = crate::cmd::trust::http(&self.base, std::time::Duration::from_secs(15))
+            .await?
+            .post(&url)
+            .json(&serde_json::json!({"decision_b64": STANDARD.encode(&decision.envelope)}))
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        if !resp.status().is_success() {
+            return Err(Self::refusal(resp).await.into());
+        }
+        Ok(())
     }
 
     /// The references of every package this server released to a custody
@@ -2712,6 +2854,14 @@ fn shadow_note(reference: &str, own: &ChannelInfo, carried: &ChannelInfo) -> Str
     )
 }
 
+/// A custodian's answer to a release policy: whether it kept this one, and
+/// the `seq` it keeps.
+#[derive(Deserialize)]
+struct StoredPolicy {
+    stored: bool,
+    seq: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3196,6 +3346,7 @@ mod tests {
             suite: "none".to_string(),
             sequencer: sequencer.to_string(),
             share: None,
+            share_key_links: Vec::new(),
             tier: None,
         }
     }
