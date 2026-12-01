@@ -2238,7 +2238,7 @@ mod tests {
                     status: Some(409),
                     code: jig_pipeline::fanout::CHANNEL_NEEDS_UPGRADE.to_string(),
                     ref_cid: Some("bafkchannel".to_string()),
-                    message: "block kind `sequencer-set` at seq 4".to_string(),
+                    message: "block kind `future-kind` at seq 4".to_string(),
                     retry_after_ms: None,
                 })],
                 Frame::Submit { bundle_b64, .. } => vec![ack(&bundle_b64)],
@@ -2252,7 +2252,7 @@ mod tests {
         assert!(!stream.lagged());
         assert_eq!(
             stream.server_needs_upgrade().as_deref(),
-            Some("block kind `sequencer-set` at seq 4")
+            Some("block kind `future-kind` at seq 4")
         );
         let block = text_block(&client, "still answered");
         let expected = block.cid();
@@ -3176,6 +3176,7 @@ mod tests {
             welcome: contradiction.welcome.clone(),
             items: contradiction.evidence.clone(),
             proof: contradiction.proof.clone().map(|p| *p),
+            key_links: Vec::new(),
         };
         let checked = crate::evidence::verify(&bundle).unwrap();
         assert!(
