@@ -1079,6 +1079,30 @@ mod tests {
             0,
             "nothing sent after the share ended"
         );
+
+        // The link drops after queuing the first record: the next link gets
+        // both, not the second alone.
+        state
+            .ingest_ctx
+            .store
+            .move_contract_offer(&[1; 32], OfferState::Ended, OfferState::Accepted, None)
+            .unwrap();
+        for _ in 0..PEER_QUEUE - 1 {
+            takes.send("filler", Vec::new()).unwrap();
+        }
+        heads.forward(&channel, &fork, None, true);
+        assert_eq!(heads.pending_forks(), 1);
+        drop(inbox);
+        assert!(takes.is_closed());
+        let (next, mut next_inbox) = PeerSender::with_features(target.clone(), true, true);
+        state.peers.register(next);
+        heads.retry_pending();
+        assert_eq!(heads.pending_forks(), 0);
+        assert_eq!(
+            heads_in(&mut next_inbox),
+            2,
+            "both records on the next link"
+        );
     }
 
     /// A fork a follower kept where no head reached it (a record landing on
