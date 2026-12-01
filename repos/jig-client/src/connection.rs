@@ -168,11 +168,16 @@ fn head_shows(
             );
             HeadShows::Nothing
         }
-        crate::chain::SeenCheck::Ahead { to } => HeadShows::Ahead(ChainGap {
-            channel_id: channel_id.to_string(),
-            from: chain.head().map_or(0, |h| h.seq + 1),
-            to: to + 1,
-        }),
+        // A gap is half-open, so a head at the last representable seq has no
+        // end to name: nothing to fill, and nothing a real chain reaches.
+        crate::chain::SeenCheck::Ahead { to } => match to.checked_add(1) {
+            Some(end) => HeadShows::Ahead(ChainGap {
+                channel_id: channel_id.to_string(),
+                from: chain.head().map_or(0, |h| h.seq.saturating_add(1)),
+                to: end,
+            }),
+            None => HeadShows::Nothing,
+        },
         _ => HeadShows::Nothing,
     }
 }
@@ -2527,6 +2532,38 @@ mod tests {
             );
         }
         out
+    }
+
+    /// A head at the last representable seq has no half-open end: it shows
+    /// nothing, rather than a gap that wraps or a panic. One below it is an
+    /// ordinary gap.
+    #[test]
+    fn a_head_at_the_last_seq_shows_no_gap() {
+        let key = test_signing_key();
+        let blocks = bundles(1);
+        let records = records_for(&key, &[blocks[0].1.as_str()]);
+        let did =
+            jig_core::Did::from_ed25519_pubkey(key.verifying_key().as_bytes()).to_did_jig_string();
+        let mut chain = crate::chain::ChannelChain::new(&records[0].channel_id, &did, None);
+        chain.accept(&records[0], None).unwrap();
+        let at = |seq: u64| {
+            jig_pipeline::ingest_record::RecordSigner {
+                channel_id: records[0].channel_id.clone(),
+                key: &key,
+                ingest_wall_ms: 1,
+                ingest_logical: 0,
+            }
+            .sign(seq, &blocks[0].1, [7; 32])
+            .unwrap()
+        };
+        assert!(matches!(
+            head_shows(&chain, &records[0].channel_id, &at(u64::MAX)),
+            HeadShows::Nothing
+        ));
+        match head_shows(&chain, &records[0].channel_id, &at(u64::MAX - 1)) {
+            HeadShows::Ahead(gap) => assert_eq!((gap.from, gap.to), (1, u64::MAX)),
+            _ => panic!("expected a gap"),
+        }
     }
 
     #[tokio::test]

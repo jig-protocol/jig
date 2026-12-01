@@ -1063,7 +1063,7 @@ async fn handle_client_frame(
             let id = state
                 .ingest_ctx
                 .fanout
-                .subscribe_local(sub_scope, who, sub_tx.clone())
+                .subscribe_local(sub_scope, who.clone(), sub_tx.clone())
                 .await;
             session.sub_id = Some(id);
             if let Some(tx) = &session.notice_tx {
@@ -1078,8 +1078,18 @@ async fn handle_client_frame(
             // What this server's heads show of the channel, to a client that
             // takes them (JEP-0002 rule 10): a fork it holds the proof of,
             // or a head past what it serves. Signed by the sequencer, so the
-            // client checks them itself.
-            if session.heads {
+            // client checks them itself. They go straight to the socket, not
+            // through fanout's per-delivery check, so the read check runs
+            // again here: a membership removed since the one above is not
+            // read past.
+            let still_reads = match (&who, state.ingest_ctx.store.get_channel_by_id(&sub_key)) {
+                (SubscriberIdentity::Did(did), Ok(Some(channel))) => {
+                    authorize_subscribe(state, &channel, did).is_ok()
+                }
+                (SubscriberIdentity::Did(_), Err(_)) => false,
+                _ => true,
+            };
+            if session.heads && still_reads {
                 for record_b64 in
                     crate::v0_0_2_heads::for_subscriber(&state.ingest_ctx.store, &sub_key)
                 {

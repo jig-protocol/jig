@@ -93,8 +93,8 @@ enum Kept {
     /// Kept, or not, against the head kept already: `advanced` if it is now
     /// the highest.
     Kept { advanced: bool },
-    /// The chain holds a record at the head's seq, in its stored form: not
-    /// kept, and compared instead.
+    /// The chain holds a record at the head's seq, or another head is kept
+    /// at it, in its stored form: not kept, and compared instead.
     Landed(Vec<u8>),
 }
 
@@ -250,6 +250,22 @@ impl SqliteStore {
             .optional()?;
         if let Some(held) = landed {
             return Ok(Kept::Landed(held));
+        }
+        // Another head kept at this very seq: as much a second record there
+        // as one the chain landed, and compared the same way.
+        let kept: Option<(i64, Vec<u8>)> = conn
+            .query_row(
+                "SELECT seq, record FROM channel_heads WHERE channel_id = ?1",
+                [channel_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((seq, kept)) = kept
+            && seq == head.seq as i64
+            && kept != envelope
+            && let Ok(kept) = IngestRecord::from_cose(&kept)
+        {
+            return Ok(Kept::Landed(kept.encode()));
         }
         let changed = conn.execute(
             "INSERT INTO channel_heads (channel_id, seq, record, received_at)
@@ -448,6 +464,45 @@ mod tests {
                 advanced: false
             }
         );
+    }
+
+    /// Two heads at one seq past the chain, both the sequencer's: the second
+    /// is a fork against the first, kept as evidence, not dropped as no
+    /// higher than what is kept.
+    #[test]
+    fn another_head_at_the_kept_heads_seq_is_a_fork() {
+        let owner = generate_signing_key();
+        let (store, _) = follower(&owner);
+        let channel = label_cid("Create");
+        let first = sign_at(&owner, 3, "b3", [7; 32]);
+        let second = sign_at(&owner, 3, "b3Other", [7; 32]);
+        assert!(matches!(
+            store
+                .check_head(&channel, &first.cose_bytes().unwrap())
+                .unwrap(),
+            HeadCheck::Ahead {
+                seq: 3,
+                advanced: true
+            }
+        ));
+        let check = store
+            .check_head(&channel, &second.cose_bytes().unwrap())
+            .unwrap();
+        assert!(
+            matches!(
+                check,
+                HeadCheck::Fork {
+                    seq: 3,
+                    first: true,
+                    ..
+                }
+            ),
+            "{check:?}"
+        );
+        let evidence = store.chain_evidence(&channel).unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(IngestRecord::decode(&evidence[0].held).unwrap(), first);
+        assert_eq!(IngestRecord::decode(&evidence[0].offered).unwrap(), second);
     }
 
     #[test]

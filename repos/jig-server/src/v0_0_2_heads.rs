@@ -188,17 +188,26 @@ impl Heads {
         match &check {
             HeadCheck::Ahead { advanced: true, .. } => {
                 self.fetch_up_to(channel_id);
-                self.forward(channel_id, envelope, from, false);
+                self.forward(channel_id, &[envelope.to_vec()], from, false);
             }
             HeadCheck::Fork {
-                first: true, seq, ..
+                first: true,
+                seq,
+                held,
             } => {
                 tracing::warn!(
                     channel_id,
                     seq,
                     "a head shows the channel's sequencer forked"
                 );
-                self.forward(channel_id, envelope, from, true);
+                // Both records: a peer holding either one finds the other
+                // contradicts it. The one this server holds goes first, so a
+                // peer holding the offered one is not told only what it has.
+                let held = IngestRecord::decode(held)
+                    .ok()
+                    .and_then(|r| r.cose_bytes().ok());
+                let frames: Vec<Vec<u8>> = held.into_iter().chain([envelope.to_vec()]).collect();
+                self.forward(channel_id, &frames, from, true);
             }
             _ => {}
         }
@@ -243,19 +252,24 @@ impl Heads {
         targets
     }
 
-    /// Send `envelope` on to every target but `from` that is a configured
-    /// peer, on links that take heads. An ordinary head goes at most once
-    /// every [`FORWARD_EVERY`] per peer and channel. A `fork`, the first kept
-    /// for the channel, goes whatever the interval, and is held for a peer
-    /// that cannot take it now, to be sent again ([`Self::retry_pending`]).
-    /// A share-holder the operator has since delisted is told nothing,
-    /// whatever its share's state.
-    fn forward(&self, channel_id: &str, envelope: &[u8], from: Option<&str>, fork: bool) {
-        let body = ChannelHead {
-            channel_id: channel_id.to_string(),
-            record: envelope.to_vec(),
-        }
-        .encode();
+    /// Send `envelopes`, in order, on to every target but `from` that is a
+    /// configured peer, on links that take heads. An ordinary head goes at
+    /// most once every [`FORWARD_EVERY`] per peer and channel. A `fork`, the
+    /// first kept for the channel, is both of its records; it goes whatever
+    /// the interval, and what a peer cannot take now is held, to be sent
+    /// again ([`Self::retry_pending`]). A share-holder the operator has since
+    /// delisted is told nothing, whatever its share's state.
+    fn forward(&self, channel_id: &str, envelopes: &[Vec<u8>], from: Option<&str>, fork: bool) {
+        let bodies: Vec<Vec<u8>> = envelopes
+            .iter()
+            .map(|envelope| {
+                ChannelHead {
+                    channel_id: channel_id.to_string(),
+                    record: envelope.clone(),
+                }
+                .encode()
+            })
+            .collect();
         let now = tokio::time::Instant::now();
         for target in self.targets(channel_id) {
             if from.is_some_and(|f| jig_pipeline::handshake::same_did(f, &target))
@@ -273,17 +287,30 @@ impl Heads {
             {
                 continue;
             }
-            if self.send_to(&target, &body) {
+            let unsent = self.send_all(&target, &bodies);
+            if unsent.len() < bodies.len() {
                 forwarded.at.insert(key.clone(), now);
-                // Only the fork's own frame settles a held fork: an ordinary
+            }
+            if fork {
+                // Only the fork's own frames settle a held fork: an ordinary
                 // head carries none of its evidence.
-                if fork {
+                if unsent.is_empty() {
                     forwarded.forks.remove(&key);
+                } else {
+                    forwarded.hold(key, unsent);
                 }
-            } else if fork {
-                forwarded.hold(key, body.clone());
             }
         }
+    }
+
+    /// Queue `bodies` on `target`, in order, stopping at the first it cannot
+    /// take. What was not queued.
+    fn send_all(&self, target: &str, bodies: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let sent = bodies
+            .iter()
+            .take_while(|body| self.send_to(target, body))
+            .count();
+        bodies[sent..].to_vec()
     }
 
     /// Queue `body` on `target`'s newest live link that granted heads.
@@ -305,8 +332,9 @@ impl Heads {
     }
 
     /// Send again the first-fork frames a peer could not take: no link that
-    /// takes heads, or a full queue. A peer the operator has since delisted
-    /// is dropped from them.
+    /// takes heads, or a full queue. A peer the operator has since delisted,
+    /// or that no longer holds a share of the channel nor owns it, is dropped
+    /// from them.
     pub fn retry_pending(&self) {
         let now = tokio::time::Instant::now();
         let mut forwarded = self.forwarded.lock().unwrap_or_else(|p| p.into_inner());
@@ -315,12 +343,25 @@ impl Heads {
             .iter()
             .map(|(k, b)| (k.clone(), b.clone()))
             .collect();
-        for (key, body) in pending {
-            if crate::v0_0_2_federation::configured_peer(&self.federation, &key.0).is_none() {
+        for (key, bodies) in pending {
+            let still_a_target = self
+                .targets(&key.1)
+                .iter()
+                .any(|t| jig_pipeline::handshake::same_did(t, &key.0));
+            if !still_a_target
+                || crate::v0_0_2_federation::configured_peer(&self.federation, &key.0).is_none()
+            {
                 forwarded.forks.remove(&key);
-            } else if self.send_to(&key.0, &body) {
+                continue;
+            }
+            let unsent = self.send_all(&key.0, &bodies);
+            if unsent.len() < bodies.len() {
+                forwarded.at.insert(key.clone(), now);
+            }
+            if unsent.is_empty() {
                 forwarded.forks.remove(&key);
-                forwarded.at.insert(key, now);
+            } else {
+                forwarded.forks.insert(key, unsent);
             }
         }
     }
@@ -366,12 +407,13 @@ impl Heads {
 struct Forwarded {
     /// When each channel's head was last queued for each peer.
     at: HashMap<(String, String), tokio::time::Instant>,
-    /// First-fork frames a peer has not taken, by peer and channel.
-    forks: HashMap<(String, String), Vec<u8>>,
+    /// First-fork frames a peer has not taken yet, in order, by peer and
+    /// channel.
+    forks: HashMap<(String, String), Vec<Vec<u8>>>,
 }
 
 impl Forwarded {
-    fn hold(&mut self, key: (String, String), body: Vec<u8>) {
+    fn hold(&mut self, key: (String, String), body: Vec<Vec<u8>>) {
         if self.forks.len() >= MAX_PENDING_FORKS && !self.forks.contains_key(&key) {
             tracing::warn!(
                 peer = key.0,
@@ -796,31 +838,54 @@ mod tests {
                 .count()
         };
         let record = held.cose_bytes().unwrap();
+        let head = std::slice::from_ref(&record);
+        // A fork is both of its records.
+        let fork = [record.clone(), record.clone()];
 
-        heads.forward(&channel, &record, None, false);
+        heads.forward(&channel, head, None, false);
         assert_eq!(heads_in(&mut inbox), 1, "on the link that granted heads");
         assert_eq!(heads_in(&mut newer_inbox), 0);
-        // A fork inside the interval still goes.
-        heads.forward(&channel, &record, None, true);
-        assert_eq!(heads_in(&mut inbox), 1);
+        // A fork inside the interval still goes, both records.
+        heads.forward(&channel, &fork, None, true);
+        assert_eq!(heads_in(&mut inbox), 2);
 
         // A full queue: the fork is held, and sent once there is room.
         for _ in 0..PEER_QUEUE {
             takes.send("filler", Vec::new()).unwrap();
         }
-        heads.forward(&channel, &record, None, true);
+        heads.forward(&channel, &fork, None, true);
         assert_eq!(heads.pending_forks(), 1);
         heads.retry_pending();
         assert_eq!(heads.pending_forks(), 1, "still no room");
         assert_eq!(heads_in(&mut inbox), 0, "only the filler was queued");
         // An ordinary head sent before the retry does not settle the fork.
         tokio::time::advance(FORWARD_EVERY).await;
-        heads.forward(&channel, &record, None, false);
+        heads.forward(&channel, head, None, false);
         assert_eq!(heads_in(&mut inbox), 1);
         assert_eq!(heads.pending_forks(), 1, "the fork still waits");
         heads.retry_pending();
         assert_eq!(heads.pending_forks(), 0);
-        assert_eq!(heads_in(&mut inbox), 1);
+        assert_eq!(heads_in(&mut inbox), 2);
+
+        // Held for a peer whose share has since ended: dropped, not sent.
+        for _ in 0..PEER_QUEUE {
+            takes.send("filler", Vec::new()).unwrap();
+        }
+        heads.forward(&channel, &fork, None, true);
+        assert_eq!(heads.pending_forks(), 1);
+        while inbox.try_recv().is_ok() {}
+        state
+            .ingest_ctx
+            .store
+            .move_contract_offer(&[1; 32], OfferState::Accepted, OfferState::Ended, None)
+            .unwrap();
+        heads.retry_pending();
+        assert_eq!(heads.pending_forks(), 0, "no longer a target");
+        assert_eq!(
+            heads_in(&mut inbox),
+            0,
+            "nothing sent after the share ended"
+        );
     }
 
     /// A connection's allowance takes its burst, then refuses with the wait
