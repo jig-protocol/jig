@@ -220,6 +220,28 @@ impl Heads {
         Taken::Checked(self.check(Some(&peer), channel_id, envelope))
     }
 
+    /// Whether `body`, a [`HEAD_FRAME`] from `peer`, is the other record of
+    /// a fork whose first this service took from that peer, so that
+    /// [`Self::take_from_peer`] takes it uncharged. Changes nothing.
+    pub fn pairs_with(&self, peer: &Did, body: &[u8]) -> bool {
+        let Some(head) = ChannelHead::decode(body) else {
+            return false;
+        };
+        let Ok(record) = IngestRecord::from_cose(&head.record) else {
+            return false;
+        };
+        self.paired
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&peer.to_did_jig_string())
+            .is_some_and(|c| {
+                c.taken
+                    && c.channel_id == head.channel_id
+                    && c.seq == record.seq
+                    && c.hash != record.hash()
+            })
+    }
+
     /// The store's check ([`jig_pipeline::heads`]), which looks at bytes
     /// before signatures, and what follows from it. The sender is charged
     /// already, before the channel is looked up, so that a refusal does not
@@ -836,11 +858,24 @@ mod tests {
             ));
         }
         // Its last token takes the first record, and the second rides on it.
+        // The address limit asks first (`pairs_with`): only that second
+        // record, of that peer, is let past it.
         let (a, b) = (other(1), other(2));
+        let frame = |record: &[u8]| {
+            ChannelHead {
+                channel_id: channel.clone(),
+                record: record.to_vec(),
+            }
+            .encode()
+        };
+        assert!(!heads.pairs_with(&peer, &frame(&b)), "nothing taken yet");
         assert!(matches!(
             heads.take_from_peer(&peer, &channel, &a),
             Taken::Checked(_)
         ));
+        assert!(heads.pairs_with(&peer, &frame(&b)));
+        assert!(!heads.pairs_with(&peer, &frame(&a)), "a replay is no pair");
+        assert!(!heads.pairs_with(&Did::from_ed25519_pubkey(&[8; 32]), &frame(&b)));
         assert!(matches!(
             heads.take_from_peer(&peer, &channel, &b),
             Taken::Checked(_)
@@ -852,6 +887,7 @@ mod tests {
             heads.take_from_peer(&peer, &channel, &c),
             Taken::RateLimited(_)
         ));
+        assert!(!heads.pairs_with(&peer, &frame(&d)), "refused, so no pass");
         tokio::time::advance(Duration::from_secs(60)).await;
         assert!(matches!(
             heads.take_from_peer(&peer, &channel, &d),

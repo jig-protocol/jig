@@ -427,7 +427,13 @@ async fn handle_socket(
                     match msg {
                         // Every frame costs its sender's address, signed or not:
                         // one upgraded connection is not a licence to flood.
-                        Message::Text(text) if ip.is_some_and(|ip| !state.auth.charge_ip(ip)) => {
+                        // The second record of a peer's fork pair goes the
+                        // way the first went ([`Heads::take_from_peer`]),
+                        // here too: a pair is not split at the address.
+                        Message::Text(text)
+                            if ip.is_some_and(|ip| !state.auth.charge_ip(ip))
+                                && !second_of_a_pair(&state, &session, &text) =>
+                        {
                             // A head is no request: a refusal of it would be
                             // read as the answer to whatever the client asked
                             // last. Charged, and dropped unanswered.
@@ -625,6 +631,23 @@ struct ConnState {
     heads: bool,
     /// The connection's allowance of heads ([`crate::v0_0_2_heads::CLIENT_HEADS`]).
     head_allowance: crate::v0_0_2_heads::ClientAllowance,
+}
+
+/// Whether `text` is a peer's `channel-head` frame carrying the other record
+/// of a fork whose first the heads service just took from that peer
+/// ([`crate::v0_0_2_heads::Heads::pairs_with`]).
+fn second_of_a_pair(state: &AppState, session: &ConnState, text: &str) -> bool {
+    let (Some(peer), Some(heads)) = (&session.peer, state.heads.get()) else {
+        return false;
+    };
+    let Ok(env) = Envelope::parse(text) else {
+        return false;
+    };
+    matches!(
+        &env.frame,
+        Frame::Peer { kind, body }
+            if kind == crate::v0_0_2_heads::HEAD_FRAME && heads.pairs_with(peer, body)
+    )
 }
 
 /// A handshake that ends with the dialer's [`Frame::PeerProof`].
