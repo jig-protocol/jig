@@ -387,17 +387,6 @@ impl Heads {
     /// again ([`Self::retry_pending`]). A share-holder the operator has since
     /// delisted is told nothing, whatever its share's state.
     fn forward(&self, channel_id: &str, envelopes: &[Vec<u8>], from: Option<&str>, fork: bool) {
-        let bodies: Vec<Vec<u8>> = envelopes
-            .iter()
-            .map(|envelope| {
-                ChannelHead {
-                    channel_id: channel_id.to_string(),
-                    record: envelope.clone(),
-                }
-                .encode()
-            })
-            .collect();
-        let now = tokio::time::Instant::now();
         // Who should hear unread: the owner, if it can be read, still hears
         // now. A fork is also held for the channel, to go to every target
         // once they read again ([`Self::retry_pending`]).
@@ -413,6 +402,29 @@ impl Heads {
                 self.owner_of(channel_id).into_iter().collect()
             }
         };
+        self.forward_to(channel_id, envelopes, from, fork, targets);
+    }
+
+    /// [`Self::forward`] to `targets`, already read.
+    fn forward_to(
+        &self,
+        channel_id: &str,
+        envelopes: &[Vec<u8>],
+        from: Option<&str>,
+        fork: bool,
+        targets: Vec<String>,
+    ) {
+        let bodies: Vec<Vec<u8>> = envelopes
+            .iter()
+            .map(|envelope| {
+                ChannelHead {
+                    channel_id: channel_id.to_string(),
+                    record: envelope.clone(),
+                }
+                .encode()
+            })
+            .collect();
+        let now = tokio::time::Instant::now();
         for target in targets {
             if from.is_some_and(|f| jig_pipeline::handshake::same_did(f, &target))
                 || crate::v0_0_2_federation::configured_peer(&self.federation, &target).is_none()
@@ -491,15 +503,26 @@ impl Heads {
             .iter()
             .map(|(c, u)| (c.clone(), u.clone()))
             .collect();
+        // Forwarded to the targets this read found, so it never goes back to
+        // wait: the slot it leaves is not needed again. An entry replaced
+        // since the copy above stays for the next pass.
         for (channel_id, fork) in unresolved {
-            if self.targets(&channel_id).is_some() {
-                self.forwarded
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .unresolved
-                    .remove(&channel_id);
-                self.forward(&channel_id, &fork.envelopes, fork.from.as_deref(), true);
+            let Some(targets) = self.targets(&channel_id) else {
+                continue;
+            };
+            {
+                let mut forwarded = self.forwarded.lock().unwrap_or_else(|p| p.into_inner());
+                if forwarded.unresolved.get(&channel_id) == Some(&fork) {
+                    forwarded.unresolved.remove(&channel_id);
+                }
             }
+            self.forward_to(
+                &channel_id,
+                &fork.envelopes,
+                fork.from.as_deref(),
+                true,
+                targets,
+            );
         }
         let now = tokio::time::Instant::now();
         let mut forwarded = self.forwarded.lock().unwrap_or_else(|p| p.into_inner());
@@ -601,7 +624,7 @@ struct Forwarded {
 }
 
 /// A first fork waiting to learn who should hear it.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Unresolved {
     /// Its record envelopes, as [`Heads::forward`] takes them.
     envelopes: Vec<Vec<u8>>,

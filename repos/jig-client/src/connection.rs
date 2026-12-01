@@ -1059,9 +1059,10 @@ impl Client {
                                 // are a fork now, whether or not a block of
                                 // the channel ever comes.
                                 let signers = carried.get(&channel_id).unwrap_or(&sequencers);
-                                let signed = signers.iter().any(|s| {
-                                    jig_pipeline::handshake::same_did(s, &record.sequencer)
-                                });
+                                // Its signature checked, not only the DID it
+                                // names: a record that names a signer it was
+                                // not signed by is no head of theirs.
+                                let signed = signers.iter().any(|s| record.verify(s).is_ok());
                                 // Not one of them: nothing the chain will take,
                                 // and not held, so it cannot crowd out a head
                                 // that is.
@@ -2775,8 +2776,9 @@ mod tests {
 
     /// Two heads past the chain at one `seq`, with other contents, are a
     /// fork as they arrive, whether the chain had started or starts after
-    /// them: no block need ever land there. The same head again is one gap,
-    /// reported once.
+    /// them: no block need ever land there. Heads not signed by the
+    /// channel's sequencer, whatever DID they name, are not held. The same
+    /// head again is one gap, reported once.
     #[tokio::test]
     async fn two_heads_ahead_at_one_seq_are_a_fork_without_a_block() {
         use base64::Engine as _;
@@ -2828,6 +2830,30 @@ mod tests {
                             .sign(100 + i, &blocks[2].1, records[0].hash())
                             .unwrap(),
                         )
+                    })
+                    .collect();
+                frames.push(head(&records[1]));
+                frames.push(head(&other));
+                frames
+            },
+            // Nor do heads that name the channel's sequencer but were signed
+            // by another key.
+            {
+                let forger = test_signing_key();
+                let mut frames: Vec<String> = (0..PENDING_HEADS as u64)
+                    .map(|i| {
+                        let mut forged = jig_pipeline::ingest_record::RecordSigner {
+                            channel_id: records[0].channel_id.clone(),
+                            key: &forger,
+                            ingest_wall_ms: 1,
+                            ingest_logical: 0,
+                        }
+                        .sign(100 + i, &blocks[2].1, records[0].hash())
+                        .unwrap();
+                        forged.sequencer = records[0].sequencer.clone();
+                        forged.cose = base64::engine::general_purpose::STANDARD
+                            .encode(jig_core::cose::sign1(&forger, &forged.payload().unwrap()));
+                        head(&forged)
                     })
                     .collect();
                 frames.push(head(&records[1]));
