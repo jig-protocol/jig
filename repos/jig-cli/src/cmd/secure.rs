@@ -2767,28 +2767,9 @@ impl Secure {
         let key = self.key(slug);
         let linked = self.session.linked_from(&self.server, &key)?;
         if linked.as_deref() == Some(did) {
-            // A group from a join whose answer never came is not proof of
-            // being in: settled first, it is kept or dropped. Settled and
-            // read under the channel's commit lock, so no other process
-            // prepares a join in between whose group would read as this
-            // one's.
-            //
-            // Lock order: the commit lock ([`Self::hold`]) is taken here
-            // once, and let go before `rejoin` and `tidy_out` (through
-            // `commit`) take it themselves. Nothing under it takes it again:
-            // `reconcile_join` syncs and reads the session, whose own store
-            // lock is another file. `rejoin` calls `reconcile_join` under the
-            // lock it holds, so `reconcile_join` must never take it.
-            let in_group = {
-                let _held = self.hold(slug).await?;
-                if self.session.join_unconfirmed(&self.server, &key)?.is_some() {
-                    self.reconcile_join(slug).await?;
-                }
-                self.session.has_group(&self.server, &key)?
-            };
-            if !in_group {
-                self.rejoin(slug).await?;
-            }
+            // In the group by this device's own join, or joined now: decided
+            // and done under one hold of the commit lock ([`Self::rejoin`]).
+            self.rejoin(slug).await?;
         }
         let tidied = self.tidy_out(slug, did).await;
         if tidied.is_ok() && linked.as_deref() == Some(did) {
@@ -2797,12 +2778,27 @@ impl Secure {
         tidied
     }
 
-    /// Join `slug`'s group by this device's own external commit: what the
-    /// new DID of a key link does, already on the roster (JEP-0005 rule 7b).
-    /// One retry on a stale epoch.
+    /// Join `slug`'s group by this device's own external commit, unless it
+    /// is in it already: what the new DID of a key link does, already on the
+    /// roster (JEP-0005 rule 7b). One retry on a stale epoch.
+    ///
+    /// Whether it is in, and the join, are decided and made under one hold
+    /// of the channel's commit lock, so two processes never both find no
+    /// group and both join, the second replacing the first's. A group from a
+    /// join whose answer never came is not proof of being in: it is settled
+    /// first, kept or dropped. Nothing under the lock takes it again:
+    /// `reconcile_join` syncs and reads the session, whose own store lock is
+    /// another file; `tidy_out` takes it through `commit` only after this
+    /// returns.
     async fn rejoin(&self, slug: &str) -> Result<()> {
         let _held = self.hold(slug).await?;
         let key = self.key(slug);
+        if self.session.join_unconfirmed(&self.server, &key)?.is_some() {
+            self.reconcile_join(slug).await?;
+        }
+        if self.session.has_group(&self.server, &key)? {
+            return Ok(());
+        }
         let me = self.identity.did_string();
         for attempt in 0..2 {
             let info = self.group_info(slug).await?;
@@ -2855,8 +2851,8 @@ impl Secure {
     /// landed: its echo in history means it did, and its group is kept; a
     /// sync that reads to the head without it means it did not, and the
     /// group is dropped. Without such a sync, the join stays unconfirmed.
-    /// Called with the channel's commit lock held ([`Self::tidy`],
-    /// [`Self::rejoin`]); never takes it.
+    /// Called with the channel's commit lock held ([`Self::rejoin`]); never
+    /// takes it.
     async fn reconcile_join(&self, slug: &str) -> Result<bool> {
         let key = self.key(slug);
         let Some(cid) = self.session.join_unconfirmed(&self.server, &key)? else {
