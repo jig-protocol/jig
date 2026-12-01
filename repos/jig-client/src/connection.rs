@@ -1062,10 +1062,15 @@ impl Client {
                                 let signed = signers.iter().any(|s| {
                                     jig_pipeline::handshake::same_did(s, &record.sequencer)
                                 });
-                                if signed
-                                    && let Some(proof) = heads_waiting
-                                        .get(&channel_id)
-                                        .and_then(|held| ahead_fork(held, &record))
+                                // Not one of them: nothing the chain will take,
+                                // and not held, so it cannot crowd out a head
+                                // that is.
+                                if !signed {
+                                    continue;
+                                }
+                                if let Some(proof) = heads_waiting
+                                    .get(&channel_id)
+                                    .and_then(|held| ahead_fork(held, &record))
                                 {
                                     contradict_with(
                                         "chain-seen-forked",
@@ -2809,6 +2814,26 @@ mod tests {
             ],
             // A fresh subscriber the server sends both heads, and no block.
             vec![head(&records[1]), head(&other)],
+            // Heads by a key the channel is not held to fill no room first.
+            {
+                let mut frames: Vec<String> = (0..PENDING_HEADS as u64)
+                    .map(|i| {
+                        head(
+                            &jig_pipeline::ingest_record::RecordSigner {
+                                channel_id: records[0].channel_id.clone(),
+                                key: &test_signing_key(),
+                                ingest_wall_ms: 1,
+                                ingest_logical: 0,
+                            }
+                            .sign(100 + i, &blocks[2].1, records[0].hash())
+                            .unwrap(),
+                        )
+                    })
+                    .collect();
+                frames.push(head(&records[1]));
+                frames.push(head(&other));
+                frames
+            },
         ] {
             let (url, _) = start_scripted_server_granting(key.clone(), frames, true).await;
             let client = Client::connect(&url, test_identity()).await.unwrap();

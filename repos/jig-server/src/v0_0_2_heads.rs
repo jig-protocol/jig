@@ -398,11 +398,21 @@ impl Heads {
             })
             .collect();
         let now = tokio::time::Instant::now();
-        // Shares unread: the owner, if any, still hears; a share-holder is
-        // reached by the next head or retry once they read again.
-        let targets = self
-            .targets(channel_id)
-            .unwrap_or_else(|| self.owner_of(channel_id).into_iter().collect());
+        // Who should hear unread: the owner, if it can be read, still hears
+        // now. A fork is also held for the channel, to go to every target
+        // once they read again ([`Self::retry_pending`]).
+        let targets = match self.targets(channel_id) {
+            Some(targets) => targets,
+            None => {
+                if fork {
+                    self.forwarded
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .hold_unresolved(channel_id, envelopes, from);
+                }
+                self.owner_of(channel_id).into_iter().collect()
+            }
+        };
         for target in targets {
             if from.is_some_and(|f| jig_pipeline::handshake::same_did(f, &target))
                 || crate::v0_0_2_federation::configured_peer(&self.federation, &target).is_none()
@@ -471,6 +481,26 @@ impl Heads {
     /// or that no longer holds a share of the channel nor owns it, is dropped
     /// from them.
     pub fn retry_pending(&self) {
+        // Forks whose targets could not be read: forwarded afresh, to every
+        // target, once they can. Not under the lock `forward` takes.
+        let unresolved: Vec<(String, Unresolved)> = self
+            .forwarded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unresolved
+            .iter()
+            .map(|(c, u)| (c.clone(), u.clone()))
+            .collect();
+        for (channel_id, fork) in unresolved {
+            if self.targets(&channel_id).is_some() {
+                self.forwarded
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .unresolved
+                    .remove(&channel_id);
+                self.forward(&channel_id, &fork.envelopes, fork.from.as_deref(), true);
+            }
+        }
         let now = tokio::time::Instant::now();
         let mut forwarded = self.forwarded.lock().unwrap_or_else(|p| p.into_inner());
         let pending: Vec<_> = forwarded
@@ -502,6 +532,15 @@ impl Heads {
                 forwarded.forks.remove(&key);
             }
         }
+    }
+
+    /// How many first forks wait to learn their targets.
+    pub fn unresolved_forks(&self) -> usize {
+        self.forwarded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unresolved
+            .len()
     }
 
     /// How many first-fork frames wait for a peer.
@@ -556,9 +595,41 @@ struct Forwarded {
     /// First-fork frames a peer has not taken yet, in order, by peer and
     /// channel.
     forks: HashMap<(String, String), Vec<Vec<u8>>>,
+    /// First forks whose targets could not be read when they were found,
+    /// by channel: forwarded afresh once they can be.
+    unresolved: HashMap<String, Unresolved>,
+}
+
+/// A first fork waiting to learn who should hear it.
+#[derive(Clone)]
+struct Unresolved {
+    /// Its record envelopes, as [`Heads::forward`] takes them.
+    envelopes: Vec<Vec<u8>>,
+    /// The peer it came from, which is not told it again.
+    from: Option<String>,
 }
 
 impl Forwarded {
+    /// Hold a first fork of `channel_id` until its targets can be read.
+    /// One per channel: a later first fork there replaces it. At most
+    /// [`MAX_PENDING_FORKS`] channels wait.
+    fn hold_unresolved(&mut self, channel_id: &str, envelopes: &[Vec<u8>], from: Option<&str>) {
+        if self.unresolved.len() >= MAX_PENDING_FORKS && !self.unresolved.contains_key(channel_id) {
+            tracing::warn!(
+                channel_id,
+                "a fork not held for its targets: {MAX_PENDING_FORKS} already wait"
+            );
+            return;
+        }
+        self.unresolved.insert(
+            channel_id.to_string(),
+            Unresolved {
+                envelopes: envelopes.to_vec(),
+                from: from.map(str::to_string),
+            },
+        );
+    }
+
     fn hold(&mut self, key: (String, String), body: Vec<Vec<u8>>) {
         if self.forks.len() >= MAX_PENDING_FORKS && !self.forks.contains_key(&key) {
             tracing::warn!(
