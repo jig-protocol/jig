@@ -521,6 +521,10 @@ verifying for servers and clients whose delegation names the old DID.
 unused; delete it yourself once no backup you keep needs it. Nothing deletes
 it for you.
 
+**One server process per store.** Run one `jig-server` process against a
+given `jig_v002.db` at a time. `jig-server contracts …` works on the
+database alone and may run beside it.
+
 **`nameserver.db` is the same story, with a key in it.** `jig-nameserver`
 derives `nameserver_v002.db` and `nameserver_v002.key` from `database_path`
 (`JIG_NS_DB_PATH`) the same way, and no longer opens `nameserver.db` itself:
