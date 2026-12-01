@@ -2862,10 +2862,17 @@ impl Secure {
         // Dropped only if still pending as read: another process that read
         // the echo meanwhile, and moved the head past it, settled it, and the
         // group it kept is this device's.
-        if self.session.discard_join_if(&self.server, &key, &cid)? {
-            return Ok(false);
+        match self.session.discard_join_if(&self.server, &key, &cid)? {
+            jig_client::secure::JoinDiscard::Discarded => Ok(false),
+            jig_client::secure::JoinDiscard::Settled => {
+                Ok(self.session.has_group(&self.server, &key)?)
+            }
+            // Sent by another process since: not known yet, so not used.
+            jig_client::secure::JoinDiscard::AnotherPending => Err(anyhow::anyhow!(
+                "another join to {slug} was sent meanwhile; it is kept until a sync shows \
+                 whether it landed"
+            )),
         }
-        Ok(self.session.has_group(&self.server, &key)?)
     }
 
     async fn tidy_out(&self, slug: &str, did: &str) -> Result<()> {

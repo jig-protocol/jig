@@ -713,6 +713,11 @@ pub async fn ingest(
     // given. Without it an old key's block, checked just before its key link
     // lands, could still be sequenced after the link. Held to the landing,
     // and let go before delivery.
+    #[cfg(test)]
+    AT_THE_GATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(block_cid.clone());
     let mut channel_gate = match channel_id {
         Some(id) => Some(
             ctx.store
@@ -1771,6 +1776,11 @@ thread_local! {
     pub(crate) static BEFORE_LANDING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
+
+/// The blocks that have come to their channel's gate, by CID, before
+/// taking it: a test sees that a block it started has reached the gate.
+#[cfg(test)]
+pub(crate) static AT_THE_GATE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// The blocks that have taken their channel's gate, by CID, in order: a
 /// test sees that a block waiting at a held gate has not gone on to be
@@ -6739,12 +6749,20 @@ mod tests {
                     )
                     .await
                 }));
+                // Until the post has come to the gate, then a while longer.
+                let arrived = || super::AT_THE_GATE.lock().unwrap().contains(&post_cid_hook);
+                for _ in 0..500 {
+                    if arrived() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 let past = super::PAST_THE_GATE
                     .lock()
                     .unwrap()
                     .contains(&post_cid_hook);
-                seen.set(!hook_ctx.store.gate_free_for_content(&channel) && !past);
+                seen.set(arrived() && !hook_ctx.store.gate_free_for_content(&channel) && !past);
             }));
         });
         let link = plain(
@@ -6757,7 +6775,7 @@ mod tests {
         .expect("the member links its key");
         assert!(
             held_unjudged.get(),
-            "the post waits at the gate, unjudged, while the key link lands"
+            "the post comes to the gate and waits there, unjudged, while the key link lands"
         );
         let linked = ctx.store.get_ingest_record(&link).unwrap().unwrap();
         let task = started.lock().unwrap().take().expect("the post started");
