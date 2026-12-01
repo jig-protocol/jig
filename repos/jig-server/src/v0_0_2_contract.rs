@@ -2820,6 +2820,55 @@ mod tests {
         assert_eq!(next.seq, record.seq + 1);
     }
 
+    /// A move the old sequencer fails to take for a store error is taken
+    /// again there, without waiting for a new connection to bring it again
+    /// (JEP-0005 rule 11a).
+    #[tokio::test]
+    async fn a_move_the_old_sequencer_fails_to_store_is_taken_again() {
+        let p = pair(OfferPolicy::Accept).await;
+        let channel = p.shared(1).await;
+        p.follows.stream.pull_all();
+        p.caught_up(&channel).await;
+        let new = p.follower.server_did.to_did_jig_string();
+        let (status, body) = ask_move_accept(&p.follower, &channel, &p.user, &new).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let moved: MoveAcceptBody = serde_json::from_value(body).unwrap();
+        let set = jig_core::sequencer_move::SequencerSet {
+            channel_id: channel.clone(),
+            sequencer: moved.sequencer.clone(),
+            head: jig_core::sequencer_move::CitedHead {
+                seq: moved.head_seq,
+                hash: hex::decode(&moved.head_hash).unwrap().try_into().unwrap(),
+            },
+            accept: ContractAccept::from_envelope(
+                &base64::engine::general_purpose::STANDARD
+                    .decode(&moved.accept)
+                    .unwrap(),
+            )
+            .unwrap(),
+            reinstalls: vec![],
+        };
+        // The old sequencer's store refuses the move's first write.
+        let old = &p.owner.ingest_ctx.store;
+        old.execute_for_tests(
+            "CREATE TRIGGER no_moves BEFORE INSERT ON channel_moves
+             BEGIN SELECT RAISE(ABORT, 'refused for the test'); END;",
+        )
+        .unwrap();
+        let meta = serde_json::Value::Object(set.to_metadata().into_iter().collect());
+        post(&p.follower, &p.user, BlockKind::SequencerSet, meta)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(old.channel_moves(&channel).unwrap().is_empty());
+        old.execute_for_tests("DROP TRIGGER no_moves;").unwrap();
+        // Taken on the same connection, from the try again.
+        eventually("the move at the old sequencer", || {
+            (!old.channel_moves(&channel).unwrap().is_empty()).then_some(())
+        })
+        .await;
+    }
+
     /// A move reaches the servers that were away when it landed (JEP-0005
     /// rule 11a), without the decider sending it again while they are away:
     /// the sequencer it moved from on each new connection, and a follower
@@ -3166,6 +3215,118 @@ mod tests {
             "the new sequencer's share is accepted"
         );
         assert!(held(&wider), "a wider grant waits for the operator");
+    }
+
+    /// A follower that was away while a channel it carries moved gets the
+    /// new sequencer's re-offer before the move (JEP-0005 rule 11a): it holds
+    /// the re-offer rather than refusing it, and accepts it once the move
+    /// lands.
+    #[tokio::test]
+    async fn a_reoffer_held_until_its_move_lands_is_then_accepted() {
+        let (old, new) = (
+            SigningKey::from_bytes(&[3; 32]),
+            SigningKey::from_bytes(&[6; 32]),
+        );
+        let state = state_with(
+            vec![peer("ws://127.0.0.1:1", did_of(&new), OfferPolicy::Hold)],
+            &[],
+        );
+        crate::v0_0_2_manifest_log::publish(&Arc::new(state.clone()))
+            .await
+            .unwrap();
+        let contracts = Contracts::new(&state);
+        let store = &state.ingest_ctx.store;
+        let created = creation(&old, serde_json::json!({}));
+        let channel = created.1.to_string();
+        let offer_with = |key: &SigningKey, grant: Grant| {
+            ContractOffer::sign(
+                key,
+                &state.server_did.to_did_jig_string(),
+                created.1,
+                grant,
+                created.0.clone(),
+                b"head".to_vec(),
+                ManifestRef {
+                    cid: created.1,
+                    seq: 0,
+                },
+                vec![],
+            )
+        };
+        // The channel this server carries for the old sequencer, and its share.
+        store
+            .upsert_channel(&StoredChannel {
+                id: channel.clone(),
+                slug: "#theirs".to_string(),
+                visibility: "open".to_string(),
+                created_at: 0,
+                owner_did: did_of(&old),
+                suite: jig_core::EncryptionSuite::Unencrypted.as_str().to_string(),
+                sequencer_did: did_of(&old),
+                co_owners: vec![],
+                tiering: jig_pipeline::persist::ChannelTiering::current(
+                    "open",
+                    jig_core::EncryptionSuite::Unencrypted.as_str(),
+                ),
+            })
+            .unwrap();
+        let held = offer_with(&old, Grant::Write);
+        store
+            .put_contract_offer(&StoredOffer {
+                offer_id: held.offer_id,
+                channel_id: channel.clone(),
+                side: Side::Follower,
+                peer_did: did_of(&old),
+                grant: Grant::Write,
+                state: OfferState::Accepted,
+                offer: held.envelope.clone(),
+                answer: None,
+                share_cid: None,
+            })
+            .unwrap();
+
+        // The re-offer, before the move: held, unanswered.
+        let reoffer = offer_with(&new, Grant::Write);
+        let (out, _rx) = PeerSender::new(Did::from_ed25519_pubkey(new.verifying_key().as_bytes()));
+        contracts.on_offer(reoffer.clone(), None, &out).unwrap();
+        let kept = store
+            .get_contract_offer(&reoffer.offer_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (kept.state, kept.answer.is_some()),
+            (OfferState::Held, false)
+        );
+        contracts.rejudge_reoffers();
+        let kept = store
+            .get_contract_offer(&reoffer.offer_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.state, OfferState::Held, "still held without the move");
+
+        // The move lands: the held re-offer is accepted.
+        store
+            .record_move_for_tests(
+                &channel,
+                &jig_pipeline::follow::ChannelMove {
+                    seq: 4,
+                    sequencer: did_of(&new),
+                    previous: did_of(&old),
+                    block_cid: "bafkmove".to_string(),
+                },
+            )
+            .unwrap();
+        contracts.rejudge_reoffers();
+        let kept = store
+            .get_contract_offer(&reoffer.offer_id)
+            .unwrap()
+            .unwrap();
+        assert_ne!(kept.state, OfferState::Held, "{:?}", kept.state);
+        assert!(
+            matches!(kept.state, OfferState::Accepting | OfferState::Accepted),
+            "{:?}",
+            kept.state
+        );
     }
 
     /// The re-offers still to make after a restart come from the moves to
