@@ -1093,10 +1093,15 @@ impl ChannelChain {
         };
         let saved = self.head.clone();
         let saved_prior = self.prior_moves.clone();
+        // Whether the move is taken on trust of this step: undone with the
+        // head if the step does not take the chain to its record.
+        let mut speculative = true;
         match self.head.as_mut() {
             Some(head) => {
                 if record.seq > head.seq && !head.moves.iter().any(|m| m.seq == moved.seq) {
                     head.moves.push(moved);
+                } else {
+                    speculative = false;
                 }
             }
             // No head yet: the move is checked as the chain's first, and the
@@ -1114,7 +1119,9 @@ impl ChannelChain {
             .head
             .as_ref()
             .is_some_and(|h| h.seq == record.seq && h.hash == hex::encode(record.hash()));
-        if !advanced {
+        // A move the head already holds, read again below it, keeps what the
+        // read filled in.
+        if result.is_err() || (speculative && !advanced) {
             self.head = saved;
         }
         if result.is_err() {
@@ -1899,6 +1906,59 @@ mod tests {
             chain.accept_block_live(&set, None, &bundle, Some(&sig)),
             Ok(Step::Next)
         );
+    }
+
+    /// A move the head already holds, read again below it to fill the run it
+    /// sits in, keeps what the read filled in: the run closes and stays
+    /// closed, here and in a head picked up from this one.
+    #[test]
+    fn a_held_move_read_into_its_run_keeps_the_run_filled() {
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let (owner, new) = (generate_signing_key(), generate_signing_key());
+        let mut server = Seq::new();
+        let old = server.did();
+        let create = server.push("bafyCreate", 10);
+        let (b1_bundle, b1_sig, b1_cid) = text_block("b1");
+        let b1 = server.push_cid(&b1_cid, 20);
+        let (bundle, sig) = move_block(&server, &new, &owner);
+        let set_cid = crate::open::open(&crate::DeliveredBlock {
+            bundle_b64: bundle.clone(),
+            sig_b64: Some(sig.clone()),
+            receipts: Vec::new(),
+            delivery_cid: String::new(),
+            ingest: None,
+        })
+        .unwrap()
+        .cid;
+        server.key = new.clone();
+        let set = server.push_cid(&set_cid, 30);
+        let b3 = server.push("b3", 40);
+        let held = vec![HeadMove {
+            seq: set.seq,
+            sequencer: did(&new),
+        }];
+        let mut chain = ChannelChain::new(&label_cid("bafyCreate"), &old, None)
+            .with_owners(vec![did(&owner)])
+            .with_moves(held);
+        assert_eq!(chain.accept_live(&create, None), Ok(Step::Next));
+        assert_eq!(
+            chain.accept_live(&b3, None),
+            Ok(Step::Gap { from: 1, to: 3 })
+        );
+        assert_eq!(
+            chain.accept_block(&b1, Some(&b1_cid), &b1_bundle, Some(&b1_sig)),
+            Ok(Step::Behind)
+        );
+        assert_eq!(
+            chain.accept_block(&set, None, &bundle, Some(&sig)),
+            Ok(Step::Behind)
+        );
+        assert!(chain.head().unwrap().gaps.is_empty());
+        assert_eq!(chain.moves().len(), 1);
+        let resumed = ChannelChain::new(&label_cid("bafyCreate"), &old, chain.head().cloned());
+        assert!(resumed.head().unwrap().gaps.is_empty());
     }
 
     /// A key link delivered unsigned right after a live gap is unread too:

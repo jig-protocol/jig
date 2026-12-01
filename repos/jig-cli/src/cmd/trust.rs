@@ -541,7 +541,12 @@ async fn check_chain_in(
      -> Result<std::result::Result<Step, (u64, u64)>> {
         let before = chain.clone();
         match match bundle {
-            Some((bundle, sig)) => chain.accept_block(record, block, bundle, sig.as_deref()),
+            // Held to the CID the bundle opens to, not the one the record
+            // names: a server that delivers another block is caught here.
+            Some((bundle, sig)) => {
+                let opened = opened_cid(bundle, sig);
+                chain.accept_block(record, opened.as_deref().or(block), bundle, sig.as_deref())
+            }
             None => chain.accept_unverified(record),
         } {
             Ok(step) => Ok(Ok(step)),
@@ -758,9 +763,13 @@ async fn read_unread_run(
             return Ok(false);
         };
         let before = chain.clone();
-        chain
-            .accept_block(record, Some(&cid), &bundle, sig.as_deref())
-            .map_err(|e| contradiction(&before, record, &e))?;
+        match chain.accept_block(record, Some(&cid), &bundle, sig.as_deref()) {
+            Ok(_) => {}
+            // A move in the run that history this check cannot read still
+            // keeps from being judged: the run is not read, not contradicted.
+            Err(jig_client::chain::ChainBreak::MoveUnverified { .. }) => return Ok(false),
+            Err(e) => return Err(contradiction(&before, record, &e)),
+        }
     }
     Ok(chain
         .head()
@@ -1502,6 +1511,23 @@ mod tests {
         .unwrap()
     }
 
+    /// [`sign`] for a block whose real CID is `cid`.
+    fn sign_cid(
+        key: &ed25519_dalek::SigningKey,
+        seq: u64,
+        cid: &str,
+        prev: [u8; 32],
+    ) -> IngestRecord {
+        RecordSigner {
+            channel_id: label_cid("bafyCreate"),
+            key,
+            ingest_wall_ms: 1_000 + seq,
+            ingest_logical: 0,
+        }
+        .sign(seq, cid, prev)
+        .unwrap()
+    }
+
     /// A pin store holding `#ops` on [`SERVER`], sequenced by `key`, verified
     /// up to `head`.
     fn pinned(
@@ -1778,8 +1804,6 @@ mod tests {
         };
         let r0 = sign(&key, 0, "bafyCreate", GENESIS_PREV);
         let r1 = sign(&key, 1, "bafyA", r0.hash());
-        let r2 = sign(&new, 2, "set", r1.hash());
-        let r3 = sign(&new, 3, "bafyB", r2.hash());
         let channel: cid::Cid = label_cid("bafyCreate").parse().unwrap();
         let held = ContractOffer::sign(
             &key,
@@ -1821,6 +1845,8 @@ mod tests {
             serde_json::Value::Object(set.to_metadata().into_iter().collect()),
         );
         let b64 = base64::engine::general_purpose::STANDARD;
+        let r2 = sign_cid(&new, 2, &block.cid(), r1.hash());
+        let r3 = sign(&new, 3, "bafyB", r2.hash());
         let bundles: DeliveredBundles = [(
             r2.block_cid.clone(),
             (
@@ -1849,6 +1875,28 @@ mod tests {
         assert_eq!(
             pins.moved_to(SERVER, &label_cid("bafyCreate")),
             Some(did(&new).as_str())
+        );
+
+        // The same move delivered for a record that names another block: the
+        // server sent a block that is not the record's, and nothing moves.
+        let other = sign(&new, 2, "bafyOther", r1.hash());
+        let (move_bundle, move_sig) = bundles.get(&r2.block_cid).cloned().unwrap();
+        let misplaced: DeliveredBundles = [(other.block_cid.clone(), (move_bundle, move_sig))]
+            .into_iter()
+            .collect();
+        let wrong = tempfile::tempdir().unwrap();
+        let path = pinned(wrong.path(), &key, Some(&r1));
+        assert!(
+            check_chain_in(&path, &who, None, SERVER, "#ops", &[other], &misplaced)
+                .await
+                .is_err()
+        );
+        assert_eq!(head_seq(&path), Some(1));
+        assert_eq!(
+            Pins::load(&path)
+                .unwrap()
+                .moved_to(SERVER, &label_cid("bafyCreate")),
+            None
         );
 
         let bare = tempfile::tempdir().unwrap();
@@ -1886,7 +1934,6 @@ mod tests {
         };
         let r0 = sign(&key, 0, "bafyCreate", GENESIS_PREV);
         let r1 = sign(&key, 1, "bafyA", r0.hash());
-        let r2 = sign(&new, 2, "set", r1.hash());
         let channel: cid::Cid = label_cid("bafyCreate").parse().unwrap();
         let held = ContractOffer::sign(
             &key,
@@ -1928,6 +1975,7 @@ mod tests {
             serde_json::Value::Object(set.to_metadata().into_iter().collect()),
         );
         let b64 = base64::engine::general_purpose::STANDARD;
+        let r2 = sign_cid(&new, 2, &block.cid(), r1.hash());
         let bundles: DeliveredBundles = [(
             r2.block_cid.clone(),
             (
