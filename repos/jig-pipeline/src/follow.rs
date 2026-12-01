@@ -3178,6 +3178,115 @@ mod tests {
         );
     }
 
+    /// An owner's member-add that a move away refuses at its landing
+    /// changes nothing: its membership write is in the landing's
+    /// transaction, so no member row stands without the block that adds it.
+    #[tokio::test]
+    async fn an_owner_member_add_racing_a_move_away_changes_nothing() {
+        let mut owner = Owner::new().await;
+        owner.text("before the move").await;
+        let me = owner.ctx.server_did.to_did_jig_string();
+        let elsewhere =
+            Did::from_ed25519_pubkey(SigningKey::from_bytes(&[54; 32]).verifying_key().as_bytes())
+                .to_did_jig_string();
+        let member =
+            Did::from_ed25519_pubkey(SigningKey::from_bytes(&[55; 32]).verifying_key().as_bytes())
+                .to_did_jig_string();
+        let head = owner.ctx.store.chain_head_seq(&owner.channel).unwrap();
+        let store = owner.ctx.store.clone();
+        let channel = owner.channel.clone();
+        let to = elsewhere.clone();
+        crate::ingest::BEFORE_LANDING.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                store
+                    .record_move_for_tests(
+                        &channel,
+                        &ChannelMove {
+                            seq: head.unwrap() + 1,
+                            sequencer: to,
+                            previous: me,
+                            block_cid: "bafkmove".to_string(),
+                        },
+                    )
+                    .unwrap();
+            }));
+        });
+        let meta = serde_json::json!({"channel_id": owner.channel, "member_did": member});
+        let parts = signed(&owner.user, BlockKind::MemberAdd, meta);
+        let got = ingest(
+            &owner.ctx,
+            bundle(&parts),
+            parts.2.clone(),
+            IngestSource::LocalClient {
+                conn_id: 1,
+                tiers: true,
+            },
+        )
+        .await;
+        assert!(
+            matches!(&got, Err(IngestError::SequencerMoved { sequencer, .. }) if *sequencer == elsewhere),
+            "{got:?}"
+        );
+        assert_eq!(
+            owner.ctx.store.chain_head_seq(&owner.channel).unwrap(),
+            head
+        );
+        assert!(
+            !owner
+                .ctx
+                .store
+                .is_member_by_id(&owner.channel, &member)
+                .unwrap(),
+            "a member row without the block that adds it"
+        );
+    }
+
+    /// An owner's member-add whose block fails to store, for any reason,
+    /// leaves no member row: the write and the block land together.
+    #[tokio::test]
+    async fn an_owner_member_add_that_fails_to_land_changes_nothing() {
+        let mut owner = Owner::new().await;
+        owner.text("before").await;
+        let member =
+            Did::from_ed25519_pubkey(SigningKey::from_bytes(&[56; 32]).verifying_key().as_bytes())
+                .to_did_jig_string();
+        let head = owner.ctx.store.chain_head_seq(&owner.channel).unwrap();
+        // The record's insert fails, after the effect would have been made.
+        owner
+            .ctx
+            .store
+            .execute_for_tests(
+                "CREATE TRIGGER no_records BEFORE INSERT ON ingest_records
+                 BEGIN SELECT RAISE(ABORT, 'refused for the test'); END;",
+            )
+            .unwrap();
+        let meta = serde_json::json!({"channel_id": owner.channel, "member_did": member});
+        let parts = signed(&owner.user, BlockKind::MemberAdd, meta);
+        let got = ingest(
+            &owner.ctx,
+            bundle(&parts),
+            parts.2.clone(),
+            IngestSource::LocalClient {
+                conn_id: 1,
+                tiers: true,
+            },
+        )
+        .await;
+        assert!(got.is_err(), "{got:?}");
+        assert_eq!(
+            owner.ctx.store.chain_head_seq(&owner.channel).unwrap(),
+            head
+        );
+        assert!(
+            !owner
+                .ctx
+                .store
+                .is_member_by_id(&owner.channel, &member)
+                .unwrap(),
+            "a member row without the block that adds it"
+        );
+    }
+
     /// A channel moved away from this server and back again is this
     /// server's: its writes land (JEP-0005 rule 11a).
     #[tokio::test]

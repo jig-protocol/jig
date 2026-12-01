@@ -1543,21 +1543,32 @@ pub async fn ingest(
                 group.channel_id = block_cid.clone();
                 ctx.store.put_mls_group(&group)?;
             }
-            // Step 5: apply effect. A declined member-add returns before
-            // step 6 stores the block.
-            crate::effect::apply_effect(
-                &ctx.store,
-                &bundle,
-                &stored_receipt.receipt_bytes,
-                &block_cid,
-            )
-            .await
-            .map_err(
-                |e| match e.downcast_ref::<crate::persist::MemberDeclined>() {
+            let effect_error =
+                |e: anyhow::Error| match e.downcast_ref::<crate::persist::MemberDeclined>() {
                     Some(_) => declined(&manifest, resolved_channel.as_ref()),
                     None => IngestError::from(e),
-                },
-            )?;
+                };
+            // Step 5: apply effect. An owner's control block on a channel
+            // this server sequences makes its write in step 6's transaction,
+            // so a landing that refuses the block (a move away that came
+            // first, or any error storing it) leaves no change behind. Any
+            // other block's effect is made here; a declined member-add
+            // returns before step 6 stores the block.
+            let landing_effect = match (signer.as_ref(), takeover.as_ref()) {
+                (Some(_), None) => crate::effect::landing_effect(&ctx.store, &manifest, &block_cid)
+                    .map_err(effect_error)?,
+                _ => None,
+            };
+            if landing_effect.is_none() {
+                crate::effect::apply_effect(
+                    &ctx.store,
+                    &bundle,
+                    &stored_receipt.receipt_bytes,
+                    &block_cid,
+                )
+                .await
+                .map_err(effect_error)?;
+            }
             // Step 6: persist block (+ its record) + receipt
             let record = match (
                 signer.as_ref(),
@@ -1583,9 +1594,15 @@ pub async fn ingest(
                         detail: "this server signs no records for the channel".to_string(),
                     });
                 }
-                (Some(signer), None, _) => {
-                    Some(ctx.store.insert_block_sequenced(&stored_block, signer)?)
-                }
+                (Some(signer), None, _) => Some(match &landing_effect {
+                    Some(effect) => ctx
+                        .store
+                        .insert_block_sequenced_with(&stored_block, signer, |conn| {
+                            effect.apply_on(conn, &manifest, &block_cid)
+                        })?
+                        .map_err(effect_error)?,
+                    None => ctx.store.insert_block_sequenced(&stored_block, signer)?,
+                }),
                 (None, _, _) => {
                     ctx.store.insert_block(&stored_block)?;
                     None

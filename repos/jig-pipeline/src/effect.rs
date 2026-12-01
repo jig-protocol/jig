@@ -222,26 +222,35 @@ fn apply_member_add(
     m: &BlockManifest,
     block_cid: &str,
 ) -> anyhow::Result<()> {
+    let effect = member_add_effect(store, m, block_cid)?;
+    effect.apply_on(&store.conn.lock().expect("poisoned"), m, block_cid)
+}
+
+fn member_add_effect(
+    store: &SqliteStore,
+    m: &BlockManifest,
+    block_cid: &str,
+) -> anyhow::Result<LandingEffect> {
     let (named, channel) = channel_of(store, BlockKind::MemberAdd, m, block_cid, false)?;
     let channel = channel
         .ok_or_else(|| anyhow::anyhow!("member-add references unknown channel `{named}`"))?;
-    let conn = store.conn.lock().expect("poisoned");
-    // JEP-0017 rule 16, read under the lock that writes the membership: a
-    // member who has ended local adds is not added by others. On this path
-    // the block itself is stored after, in its own transaction (see
-    // `ingest`): a refusal here returns before it, and a marker stored after
-    // the membership write orders the add before the marker.
+    Ok(LandingEffect::MemberAdd(channel))
+}
+
+/// JEP-0017 rule 16, read under the lock that writes the membership: a
+/// member who has ended local adds is not added by others.
+fn declined_add_on(conn: &rusqlite::Connection, m: &BlockManifest) -> anyhow::Result<()> {
     if let Some(member) = meta_str(m, "member_did").map(canonical_did_string) {
         let signer = m
             .authors
             .first()
             .map(|a| canonical_did_string(&a.did))
             .unwrap_or_default();
-        if member != signer && crate::persist::local_adds_ended_on(&conn, &member)? {
+        if member != signer && crate::persist::local_adds_ended_on(conn, &member)? {
             return Err(crate::persist::MemberDeclined { member }.into());
         }
     }
-    member_add_on(&conn, m, block_cid, &channel)
+    Ok(())
 }
 
 fn member_add_on(
@@ -275,7 +284,11 @@ fn apply_member_remove(
     block_cid: &str,
 ) -> anyhow::Result<()> {
     let (_, channel) = channel_of(store, BlockKind::MemberRemove, m, block_cid, false)?;
-    member_remove_on(&store.conn.lock().expect("poisoned"), m, channel.as_ref())
+    LandingEffect::MemberRemove(channel).apply_on(
+        &store.conn.lock().expect("poisoned"),
+        m,
+        block_cid,
+    )
 }
 
 fn member_remove_on(
@@ -313,10 +326,19 @@ fn apply_channel_promote(
     m: &BlockManifest,
     block_cid: &str,
 ) -> anyhow::Result<()> {
+    let effect = promote_effect(store, m, block_cid)?;
+    effect.apply_on(&store.conn.lock().expect("poisoned"), m, block_cid)
+}
+
+fn promote_effect(
+    store: &SqliteStore,
+    m: &BlockManifest,
+    block_cid: &str,
+) -> anyhow::Result<LandingEffect> {
     let (named, channel) = channel_of(store, BlockKind::ChannelPromote, m, block_cid, false)?;
     let channel = channel
         .ok_or_else(|| anyhow::anyhow!("channel-promote references unknown channel `{named}`"))?;
-    promote_on(&store.conn.lock().expect("poisoned"), channel)
+    Ok(LandingEffect::Promote(channel))
 }
 
 fn promote_on(conn: &rusqlite::Connection, mut channel: StoredChannel) -> anyhow::Result<()> {
@@ -361,6 +383,15 @@ fn apply_channel_archive(
     m: &BlockManifest,
     block_cid: &str,
 ) -> anyhow::Result<()> {
+    let effect = archive_effect(store, m, block_cid)?;
+    effect.apply_on(&store.conn.lock().expect("poisoned"), m, block_cid)
+}
+
+fn archive_effect(
+    store: &SqliteStore,
+    m: &BlockManifest,
+    block_cid: &str,
+) -> anyhow::Result<LandingEffect> {
     let (named, channel) = channel_of(store, BlockKind::ChannelArchive, m, block_cid, true)?;
     let channel = channel
         .ok_or_else(|| anyhow::anyhow!("channel-archive references unknown channel `{named}`"))?;
@@ -372,8 +403,63 @@ fn apply_channel_archive(
     if !crate::roles::rights_at_channel(store, &channel, &sender, crate::roles::NEXT)?.owner {
         anyhow::bail!("channel-archive rejected: `{sender}` is not the owner of `{channel_slug}`");
     }
+    Ok(LandingEffect::Archive(channel))
+}
 
-    archive_on(&store.conn.lock().expect("poisoned"), &channel)
+/// The write an owner's control block makes to a channel this server
+/// sequences, judged against the rows as they are before it lands, and
+/// applied on the connection of the transaction that stores the block and
+/// its record: the write lands with the block or not at all. A landing that
+/// refuses the block (a move away that came first, or any error storing it)
+/// leaves no change behind.
+#[derive(Debug, Clone)]
+pub enum LandingEffect {
+    MemberAdd(StoredChannel),
+    MemberRemove(Option<StoredChannel>),
+    Promote(StoredChannel),
+    Archive(StoredChannel),
+}
+
+/// The [`LandingEffect`] of `m`, for the kinds that have one; `None` for
+/// any other kind, whose effect, if any, [`apply_effect`] makes. Its checks
+/// are [`apply_effect`]'s, and refuse the same way.
+pub fn landing_effect(
+    store: &SqliteStore,
+    m: &BlockManifest,
+    block_cid: &str,
+) -> anyhow::Result<Option<LandingEffect>> {
+    Ok(match m.kind {
+        Some(BlockKind::MemberAdd) => Some(member_add_effect(store, m, block_cid)?),
+        Some(BlockKind::MemberRemove) => {
+            let (_, channel) = channel_of(store, BlockKind::MemberRemove, m, block_cid, false)?;
+            Some(LandingEffect::MemberRemove(channel))
+        }
+        Some(BlockKind::ChannelPromote) => Some(promote_effect(store, m, block_cid)?),
+        Some(BlockKind::ChannelArchive) => Some(archive_effect(store, m, block_cid)?),
+        _ => None,
+    })
+}
+
+impl LandingEffect {
+    /// Make the write on `conn`, the landing's transaction. A member-add
+    /// that the member declined (JEP-0017 rule 16) returns
+    /// [`crate::persist::MemberDeclined`] and writes nothing.
+    pub fn apply_on(
+        &self,
+        conn: &rusqlite::Connection,
+        m: &BlockManifest,
+        block_cid: &str,
+    ) -> anyhow::Result<()> {
+        match self {
+            LandingEffect::MemberAdd(channel) => {
+                declined_add_on(conn, m)?;
+                member_add_on(conn, m, block_cid, channel)
+            }
+            LandingEffect::MemberRemove(channel) => member_remove_on(conn, m, channel.as_ref()),
+            LandingEffect::Promote(channel) => promote_on(conn, channel.clone()),
+            LandingEffect::Archive(channel) => archive_on(conn, channel),
+        }
+    }
 }
 
 fn archive_on(conn: &rusqlite::Connection, channel: &StoredChannel) -> anyhow::Result<()> {
