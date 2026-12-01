@@ -214,6 +214,29 @@ impl Heads {
         check
     }
 
+    /// Pass on the fork `channel_id`'s chain evidence holds, both of its
+    /// records, as a head that showed it would be: for a fork kept where a
+    /// record landed, which no head reached.
+    pub fn forward_evidence(&self, channel_id: &str) {
+        let evidence = match self.ctx.store.chain_evidence(channel_id) {
+            Ok(evidence) => evidence,
+            Err(e) => {
+                tracing::warn!(channel_id, "reading a fork to pass on: {e}");
+                return;
+            }
+        };
+        let Some(fork) = evidence.first() else {
+            return;
+        };
+        let frames: Vec<Vec<u8>> = [&fork.held, &fork.offered]
+            .into_iter()
+            .filter_map(|bytes| IngestRecord::decode(bytes).ok()?.cose_bytes().ok())
+            .collect();
+        if frames.len() == 2 {
+            self.forward(channel_id, &frames, None, true);
+        }
+    }
+
     /// The server that sequences `channel_id`, when it is not this one.
     fn owner_of(&self, channel_id: &str) -> Option<String> {
         let channel = self.ctx.store.get_channel_by_id(channel_id).ok()??;
@@ -225,8 +248,23 @@ impl Heads {
 
     /// A follower handed a head past its chain asks the owner for what it is
     /// missing, as its periodic pull would.
+    /// Only under a share this server still holds, as the periodic pull asks:
+    /// an owner declines a follower whose share has ended.
     fn fetch_up_to(&self, channel_id: &str) {
-        if let (Some(owner), Some(stream)) = (self.owner_of(channel_id), self.stream.get()) {
+        let (Some(owner), Some(stream)) = (self.owner_of(channel_id), self.stream.get()) else {
+            return;
+        };
+        let shared = self
+            .ctx
+            .store
+            .contract_offers_in(Side::Follower, OfferState::Accepted)
+            .is_ok_and(|shares| {
+                shares.iter().any(|s| {
+                    s.channel_id == channel_id
+                        && jig_pipeline::handshake::same_did(&s.peer_did, &owner)
+                })
+            });
+        if shared {
             stream.pull_from_head(&owner, channel_id);
         }
     }
@@ -886,6 +924,79 @@ mod tests {
             0,
             "nothing sent after the share ended"
         );
+    }
+
+    /// A fork a follower kept where no head reached it (a record landing on
+    /// another, or a second head at the kept one's seq) goes on to the
+    /// channel's owner as both of its records.
+    #[tokio::test]
+    async fn a_kept_fork_goes_on_as_both_of_its_records() {
+        use crate::v0_0_2_peer::PeerSender;
+        let state = crate::v0_0_2::AppState::for_test().unwrap();
+        let owner_key = jig_core::crypto::ed25519::generate_signing_key();
+        let owner = Did::from_ed25519_pubkey(owner_key.verifying_key().as_bytes());
+        let channel = jig_pipeline::ingest_record::label_cid("bafyFollowed");
+        state
+            .ingest_ctx
+            .store
+            .upsert_channel(&jig_pipeline::persist::StoredChannel {
+                id: channel.clone(),
+                slug: "#followed".to_string(),
+                visibility: "open".to_string(),
+                created_at: 0,
+                owner_did: owner.to_did_jig_string(),
+                suite: "none".to_string(),
+                sequencer_did: owner.to_did_jig_string(),
+                co_owners: Vec::new(),
+                tiering: jig_pipeline::persist::ChannelTiering::current("open", "none"),
+            })
+            .unwrap();
+        let at = |block: &str| {
+            jig_pipeline::ingest_record::RecordSigner {
+                channel_id: channel.clone(),
+                key: &owner_key,
+                ingest_wall_ms: 1,
+                ingest_logical: 0,
+            }
+            .sign(5, &jig_pipeline::ingest_record::label_cid(block), [7; 32])
+            .unwrap()
+        };
+        let (first, second) = (at("b5"), at("b5Other"));
+        let store = &state.ingest_ctx.store;
+        store
+            .check_head(&channel, &first.cose_bytes().unwrap())
+            .unwrap();
+        store
+            .check_head(&channel, &second.cose_bytes().unwrap())
+            .unwrap();
+        assert_eq!(store.chain_evidence(&channel).unwrap().len(), 1);
+
+        let mut federation = state.config.federation.clone();
+        federation.peers = vec![jig_config::v0_0_2_server::FederationPeer {
+            url: "wss://owner.invalid".into(),
+            expected_did: owner.to_did_jig_string(),
+            alias: None,
+            publish: false,
+            quota: None,
+            offers: Default::default(),
+        }];
+        let heads = Heads::new(
+            state.ingest_ctx.clone(),
+            Arc::new(federation),
+            state.peers.clone(),
+        );
+        let (link, mut inbox) = PeerSender::with_features(owner.clone(), true, true);
+        state.peers.register(link);
+        heads.forward_evidence(&channel);
+        let sent: Vec<IngestRecord> = std::iter::from_fn(|| inbox.try_recv().ok())
+            .filter_map(|e| match e.frame {
+                jig_pipeline::Frame::Peer { kind, body } if kind == HEAD_FRAME => {
+                    IngestRecord::from_cose(&ChannelHead::decode(&body)?.record).ok()
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, vec![first, second], "the held record, then the other");
     }
 
     /// A connection's allowance takes its burst, then refuses with the wait

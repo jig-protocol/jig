@@ -198,6 +198,12 @@ fn handle(state: &AppState) -> Contracts {
         state.peers.clone(),
     ));
     heads.set_stream(contracts.stream.clone());
+    let passes_on = Arc::downgrade(&heads);
+    contracts.stream.on_fork(Box::new(move |channel_id| {
+        if let Some(heads) = passes_on.upgrade() {
+            heads.forward_evidence(channel_id);
+        }
+    }));
     if state.heads.set(heads).is_err() {
         tracing::warn!("head gossip was already set up");
     }

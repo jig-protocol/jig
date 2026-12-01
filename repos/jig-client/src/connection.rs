@@ -139,6 +139,30 @@ pub const HEAD_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 const PENDING_HEADS: usize = 8;
 const PENDING_HEAD_CHANNELS: usize = 16;
 
+/// Keep `heads`, past `channel_id`'s chain, with those kept for it already:
+/// at most [`PENDING_HEADS`] for a channel, the highest, one per `seq`, and
+/// at most [`PENDING_HEAD_CHANNELS`] channels.
+fn keep_ahead(
+    kept: &mut HashMap<String, Vec<crate::chain::IngestRecord>>,
+    channel_id: &str,
+    heads: Vec<crate::chain::IngestRecord>,
+) {
+    if heads.is_empty() || (kept.len() >= PENDING_HEAD_CHANNELS && !kept.contains_key(channel_id)) {
+        return;
+    }
+    let held = kept.entry(channel_id.to_string()).or_default();
+    for head in heads {
+        if !held
+            .iter()
+            .any(|h| h.seq == head.seq && h.hash() == head.hash())
+        {
+            held.push(head);
+        }
+    }
+    held.sort_by_key(|h| std::cmp::Reverse(h.seq));
+    held.truncate(PENDING_HEADS);
+}
+
 /// What a head the server passed on shows against this session's chain.
 enum HeadShows {
     /// A record its sequencer signed at a `seq` where the chain holds
@@ -643,6 +667,10 @@ impl Client {
         // Heads passed on for a channel before its first block: held to the
         // chain once that block starts it.
         let mut heads_waiting: HashMap<String, Vec<crate::chain::IngestRecord>> = HashMap::new();
+        // Heads past the chain, their gap already reported: compared with the
+        // record the chain lands at their `seq`, so a block that carries
+        // another one there is a fork, not a gap filled.
+        let mut heads_ahead: HashMap<String, Vec<crate::chain::IngestRecord>> = HashMap::new();
         tokio::spawn(async move {
             let _cleanup = ReaderCleanup {
                 pending_subscriptions: pending_subs_for_reader.clone(),
@@ -819,21 +847,37 @@ impl Client {
                                     break;
                                 }
                                 let mut waiting_fork = None;
-                                if step.is_ok()
-                                    && let Some(waiting) = heads_waiting.remove(&record.channel_id)
-                                {
-                                    for head in waiting {
+                                if step.is_ok() {
+                                    // Heads held before the chain began report
+                                    // their gap now; those reported already
+                                    // do not again. Each still ahead stays.
+                                    let fresh = heads_waiting
+                                        .remove(&record.channel_id)
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .map(|h| (h, true));
+                                    let known = heads_ahead
+                                        .remove(&record.channel_id)
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .map(|h| (h, false));
+                                    let mut still = Vec::new();
+                                    for (head, report) in fresh.chain(known) {
                                         match head_shows(chain, &record.channel_id, &head) {
                                             HeadShows::Forked(proof) => {
                                                 waiting_fork = Some((head.seq, proof));
                                                 break;
                                             }
                                             HeadShows::Ahead(gap) => {
-                                                lock_gaps(&gaps_for_reader).push(gap)
+                                                if report {
+                                                    lock_gaps(&gaps_for_reader).push(gap);
+                                                }
+                                                still.push(head);
                                             }
                                             HeadShows::Nothing => {}
                                         }
                                     }
+                                    keep_ahead(&mut heads_ahead, &record.channel_id, still);
                                 }
                                 if let Some((seq, proof)) = waiting_fork {
                                     drop(chains);
@@ -993,6 +1037,7 @@ impl Client {
                                 HeadShows::Ahead(gap) => {
                                     drop(chains);
                                     lock_gaps(&gaps_for_reader).push(gap);
+                                    keep_ahead(&mut heads_ahead, &channel_id, vec![record]);
                                 }
                                 HeadShows::Nothing => {}
                             }
@@ -2626,6 +2671,71 @@ mod tests {
                 to: 6
             }]
         );
+    }
+
+    /// A head past the chain is a gap, and it is kept: a block that later
+    /// lands another record at its `seq` is a fork, not that gap filled. One
+    /// that lands the same record passes.
+    #[tokio::test]
+    async fn a_block_landing_another_record_where_a_head_is_ahead_is_a_fork() {
+        use base64::Engine as _;
+        let key = test_signing_key();
+        let blocks = bundles(3);
+        let records = records_for(&key, &[blocks[0].1.as_str(), blocks[1].1.as_str()]);
+        let other = jig_pipeline::ingest_record::RecordSigner {
+            channel_id: records[0].channel_id.clone(),
+            key: &key,
+            ingest_wall_ms: 1,
+            ingest_logical: 0,
+        }
+        .sign(1, &blocks[2].1, records[0].hash())
+        .unwrap();
+        let head = |r: &jig_pipeline::ingest_record::IngestRecord| {
+            serde_json::to_string(&Envelope::new(Frame::Head {
+                channel_id: r.channel_id.clone(),
+                record_b64: base64::engine::general_purpose::STANDARD
+                    .encode(r.cose_bytes().unwrap()),
+            }))
+            .unwrap()
+        };
+
+        // The head's own record lands: no contradiction.
+        let frames = vec![
+            block_frame(&records[0], &blocks[0].0),
+            head(&records[1]),
+            block_frame(&records[1], &blocks[1].0),
+        ];
+        let (url, _) = start_scripted_server_granting(key.clone(), frames, true).await;
+        let client = Client::connect(&url, test_identity()).await.unwrap();
+        let mut stream = client.subscribe_channel("#hello").await.unwrap();
+        assert_eq!(stream.next().await.unwrap().ingest.unwrap().seq, 0);
+        assert_eq!(stream.next().await.unwrap().ingest.unwrap().seq, 1);
+        assert!(client.contradiction().is_none());
+
+        // Another record lands there: a fork, with the head as one half.
+        let frames = vec![
+            block_frame(&records[0], &blocks[0].0),
+            head(&records[1]),
+            block_frame(&other, &blocks[2].0),
+        ];
+        let (url, _) = start_scripted_server_granting(key, frames, true).await;
+        let client = Client::connect(&url, test_identity()).await.unwrap();
+        let mut stream = client.subscribe_channel("#hello").await.unwrap();
+        assert_eq!(stream.next().await.unwrap().ingest.unwrap().seq, 0);
+        // The contradiction ends the stream; without it, the other record
+        // would be delivered and the stream left open.
+        let rest = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut delivered = 0;
+            while stream.next().await.is_some() {
+                delivered += 1;
+            }
+            delivered
+        })
+        .await;
+        assert_eq!(rest, Ok(0), "nothing past record 0 is delivered");
+        let c = client.contradiction().expect("a fork");
+        assert_eq!(c.code, "chain-seen-forked");
+        assert!(c.proof.is_some(), "with both records as the proof");
     }
 
     /// A refused head answers no request: a submit waiting when it arrives
