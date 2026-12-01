@@ -1045,8 +1045,13 @@ impl Client {
                                 if heads_waiting.len() < PENDING_HEAD_CHANNELS
                                     || heads_waiting.contains_key(&channel_id)
                                 {
+                                    // A replay takes no room: the same head
+                                    // again must not crowd out another
+                                    // record at its `seq`.
                                     let waiting = heads_waiting.entry(channel_id).or_default();
-                                    if waiting.len() < PENDING_HEADS {
+                                    if waiting.len() < PENDING_HEADS
+                                        && !waiting.iter().any(|h| h.cose == record.cose)
+                                    {
                                         waiting.push(record);
                                     }
                                 }
@@ -2779,6 +2784,16 @@ mod tests {
             };
             assert!(proof.verify().is_ok());
         }
+
+        // Replays before the chain starts take no room: PENDING_HEADS + 1
+        // copies of one head, then the other record, then the first block.
+        let mut frames: Vec<String> = (0..=PENDING_HEADS).map(|_| head(&records[1])).collect();
+        frames.push(head(&other));
+        frames.push(block_frame(&records[0], &blocks[0].0));
+        let (url, _) = start_scripted_server_granting(key.clone(), frames, true).await;
+        let client = Client::connect(&url, test_identity()).await.unwrap();
+        let _stream = client.subscribe_channel("#hello").await.unwrap();
+        assert_eq!(await_contradiction(&client).await.code, "chain-seen-forked");
 
         // The same head three times: one gap.
         let frames = vec![
