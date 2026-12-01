@@ -2473,6 +2473,7 @@ mod tests {
             welcome: contradiction.welcome.clone(),
             items: contradiction.evidence.clone(),
             proof: contradiction.proof.clone().map(|p| *p),
+            key_links: Vec::new(),
         };
         let checked = crate::evidence::verify(&bundle).unwrap();
         assert!(
