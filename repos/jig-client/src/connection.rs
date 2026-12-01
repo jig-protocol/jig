@@ -120,6 +120,36 @@ fn lock_gaps(gaps: &StdMutex<Vec<ChainGap>>) -> MutexGuard<'_, Vec<ChainGap>> {
     gaps.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Report `gap` unless the same range of the same channel is already
+/// waiting to be taken: a head passed on again does not pile up copies.
+fn report_gap(gaps: &StdMutex<Vec<ChainGap>>, gap: ChainGap) {
+    let mut gaps = lock_gaps(gaps);
+    if !gaps.contains(&gap) {
+        gaps.push(gap);
+    }
+}
+
+/// Another head held ahead of the chain at `head`'s `seq`, with other
+/// contents: both were held to the chain's signers, so the two are its
+/// sequencer's, and the proof. `None` for the same record again.
+fn ahead_fork(
+    held: &[crate::chain::IngestRecord],
+    head: &crate::chain::IngestRecord,
+) -> Option<Box<crate::evidence::Proof>> {
+    held.iter()
+        .filter(|h| h.seq == head.seq && h.hash() != head.hash())
+        .find_map(|h| {
+            let proof = crate::chain::ChainProof {
+                channel_id: head.channel_id.clone(),
+                sequencer: head.sequencer.clone(),
+                head: Some(h.clone()),
+                record: head.clone(),
+            };
+            proof.verify().ok()?;
+            Some(Box::new(crate::evidence::Proof::Chain(Box::new(proof))))
+        })
+}
+
 fn lock_defects(
     defects: &StdMutex<Vec<crate::chain::ClockDefect>>,
 ) -> MutexGuard<'_, Vec<crate::chain::ClockDefect>> {
@@ -869,8 +899,12 @@ impl Client {
                                                 break;
                                             }
                                             HeadShows::Ahead(gap) => {
+                                                if let Some(proof) = ahead_fork(&still, &head) {
+                                                    waiting_fork = Some((head.seq, proof));
+                                                    break;
+                                                }
                                                 if report {
-                                                    lock_gaps(&gaps_for_reader).push(gap);
+                                                    report_gap(&gaps_for_reader, gap);
                                                 }
                                                 still.push(head);
                                             }
@@ -1036,7 +1070,26 @@ impl Client {
                                 }
                                 HeadShows::Ahead(gap) => {
                                     drop(chains);
-                                    lock_gaps(&gaps_for_reader).push(gap);
+                                    // Another head held at its `seq`: two
+                                    // records there, whether or not a block
+                                    // ever lands one.
+                                    if let Some(proof) = heads_ahead
+                                        .get(&channel_id)
+                                        .and_then(|held| ahead_fork(held, &record))
+                                    {
+                                        contradict_with(
+                                            "chain-seen-forked",
+                                            format!(
+                                                "two heads of channel {channel_id} are record {} \
+                                                 signed by its sequencer, with other contents",
+                                                record.seq
+                                            ),
+                                            &text,
+                                            Some(proof),
+                                        );
+                                        break;
+                                    }
+                                    report_gap(&gaps_for_reader, gap);
                                     keep_ahead(&mut heads_ahead, &channel_id, vec![record]);
                                 }
                                 HeadShows::Nothing => {}
@@ -2671,6 +2724,76 @@ mod tests {
                 to: 6
             }]
         );
+    }
+
+    /// Two heads past the chain at one `seq`, with other contents, are a
+    /// fork as they arrive, whether the chain had started or starts after
+    /// them: no block need ever land there. The same head again is one gap,
+    /// reported once.
+    #[tokio::test]
+    async fn two_heads_ahead_at_one_seq_are_a_fork_without_a_block() {
+        use base64::Engine as _;
+        let key = test_signing_key();
+        let blocks = bundles(3);
+        let records = records_for(&key, &[blocks[0].1.as_str(), blocks[1].1.as_str()]);
+        let other = jig_pipeline::ingest_record::RecordSigner {
+            channel_id: records[0].channel_id.clone(),
+            key: &key,
+            ingest_wall_ms: 1,
+            ingest_logical: 0,
+        }
+        .sign(1, &blocks[2].1, records[0].hash())
+        .unwrap();
+        let head = |r: &jig_pipeline::ingest_record::IngestRecord| {
+            serde_json::to_string(&Envelope::new(Frame::Head {
+                channel_id: r.channel_id.clone(),
+                record_b64: base64::engine::general_purpose::STANDARD
+                    .encode(r.cose_bytes().unwrap()),
+            }))
+            .unwrap()
+        };
+
+        // After the chain starts, and before it.
+        for frames in [
+            vec![
+                block_frame(&records[0], &blocks[0].0),
+                head(&records[1]),
+                head(&other),
+            ],
+            vec![
+                head(&records[1]),
+                head(&other),
+                block_frame(&records[0], &blocks[0].0),
+            ],
+        ] {
+            let (url, _) = start_scripted_server_granting(key.clone(), frames, true).await;
+            let client = Client::connect(&url, test_identity()).await.unwrap();
+            let _stream = client.subscribe_channel("#hello").await.unwrap();
+            let c = await_contradiction(&client).await;
+            assert_eq!(c.code, "chain-seen-forked");
+            let Some(proof) = c.proof else {
+                panic!("both heads are the proof");
+            };
+            let crate::evidence::Proof::Chain(proof) = *proof else {
+                panic!("a chain proof");
+            };
+            assert!(proof.verify().is_ok());
+        }
+
+        // The same head three times: one gap.
+        let frames = vec![
+            block_frame(&records[0], &blocks[0].0),
+            head(&records[1]),
+            head(&records[1]),
+            head(&records[1]),
+        ];
+        let (url, _) = start_scripted_server_granting(key, frames, true).await;
+        let client = Client::connect(&url, test_identity()).await.unwrap();
+        let mut stream = client.subscribe_channel("#hello").await.unwrap();
+        assert_eq!(stream.next().await.unwrap().ingest.unwrap().seq, 0);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(client.take_chain_gaps().len(), 1);
+        assert!(client.contradiction().is_none());
     }
 
     /// A head past the chain is a gap, and it is kept: a block that later

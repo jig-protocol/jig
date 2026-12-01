@@ -112,6 +112,14 @@ impl SqliteStore {
             return Ok(HeadCheck::NotHeld);
         };
         let head = match IngestRecord::from_cose(envelope) {
+            // Stored as SQLite's signed integer, like every record's `seq`:
+            // past it, the kept head's order would not be the record's.
+            Ok(head) if i64::try_from(head.seq).is_err() => {
+                return Ok(HeadCheck::Malformed(format!(
+                    "seq {} is past the largest this server stores",
+                    head.seq
+                )));
+            }
             Ok(head) if head.channel_id == channel.id => head,
             Ok(head) => {
                 return Ok(HeadCheck::Malformed(format!(
@@ -503,6 +511,47 @@ mod tests {
         assert_eq!(evidence.len(), 1);
         assert_eq!(IngestRecord::decode(&evidence[0].held).unwrap(), first);
         assert_eq!(IngestRecord::decode(&evidence[0].offered).unwrap(), second);
+    }
+
+    /// A head at a `seq` past what SQLite stores as a signed integer is
+    /// refused before it is kept: stored, it would sort below the kept one.
+    /// The kept head stays, and still advances as before.
+    #[test]
+    fn a_head_past_the_stored_seq_range_is_refused() {
+        let owner = generate_signing_key();
+        let (store, _) = follower(&owner);
+        let channel = label_cid("Create");
+        let three = sign_at(&owner, 3, "b3", [7; 32]);
+        store
+            .check_head(&channel, &three.cose_bytes().unwrap())
+            .unwrap();
+        for seq in [1u64 << 63, u64::MAX] {
+            let far = RecordSigner {
+                channel_id: channel.clone(),
+                key: &owner,
+                ingest_wall_ms: 60,
+                ingest_logical: 0,
+            }
+            .sign(seq, &label_cid("bFar"), [7; 32])
+            .unwrap();
+            assert!(matches!(
+                store
+                    .check_head(&channel, &far.cose_bytes().unwrap())
+                    .unwrap(),
+                HeadCheck::Malformed(_)
+            ));
+        }
+        assert_eq!(store.kept_head_record(&channel).unwrap(), Some(three));
+        let four = sign_at(&owner, 4, "b4", [7; 32]);
+        assert!(matches!(
+            store
+                .check_head(&channel, &four.cose_bytes().unwrap())
+                .unwrap(),
+            HeadCheck::Ahead {
+                seq: 4,
+                advanced: true
+            }
+        ));
     }
 
     #[test]

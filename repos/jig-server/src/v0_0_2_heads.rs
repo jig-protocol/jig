@@ -110,6 +110,11 @@ pub struct Heads {
     /// first-fork frames a peer has not yet taken, by peer and channel. One
     /// lock, held from the choice of a link to the frame's admission.
     forwarded: Mutex<Forwarded>,
+    /// Per peer, the last head it was charged for, and whether it was
+    /// taken: another record at that channel and `seq`, the other half of a
+    /// fork a carrier passes on, goes the same way uncharged
+    /// ([`Self::take_from_peer`]).
+    paired: Mutex<HashMap<String, Charged>>,
     /// Signatures checked: what a flood of heads cost.
     verifications: AtomicU64,
 }
@@ -127,6 +132,7 @@ impl Heads {
             stream: OnceLock::new(),
             from_peers: RequestLimit::new(PEER_HEADS),
             forwarded: Mutex::new(Forwarded::default()),
+            paired: Mutex::new(HashMap::new()),
             verifications: AtomicU64::new(0),
         }
     }
@@ -164,8 +170,52 @@ impl Heads {
             return Taken::Checked(HeadCheck::Malformed("past the record size".into()));
         }
         let peer = peer.to_did_jig_string();
-        if let Err(wait) = self.from_peers.take(&peer, "", tokio::time::Instant::now()) {
-            return Taken::RateLimited(wait);
+        // A first fork comes as two heads at one `seq`, back to back: the
+        // second goes the way the first went, without a charge of its own,
+        // so a peer near its limit takes both records or neither. One pass
+        // per charged head, so this at most doubles what a peer can send.
+        // A replay of the same record is charged like any head.
+        let record = IngestRecord::from_cose(envelope).ok();
+        let paired = {
+            let mut pairs = self.paired.lock().unwrap_or_else(|p| p.into_inner());
+            match (pairs.get(&peer), &record) {
+                (Some(c), Some(r))
+                    if c.channel_id == channel_id && c.seq == r.seq && c.hash != r.hash() =>
+                {
+                    let taken = c.taken;
+                    pairs.remove(&peer);
+                    Some(taken)
+                }
+                _ => None,
+            }
+        };
+        let charge = || self.from_peers.take(&peer, "", tokio::time::Instant::now());
+        let taken = match paired {
+            Some(taken) => taken,
+            None => {
+                let taken = charge();
+                if let Some(r) = &record {
+                    self.paired
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(
+                            peer.clone(),
+                            Charged {
+                                channel_id: channel_id.to_string(),
+                                seq: r.seq,
+                                hash: r.hash(),
+                                taken: taken.is_ok(),
+                            },
+                        );
+                }
+                if let Err(wait) = taken {
+                    return Taken::RateLimited(wait);
+                }
+                true
+            }
+        };
+        if !taken {
+            return Taken::RateLimited(Duration::ZERO);
         }
         Taken::Checked(self.check(Some(&peer), channel_id, envelope))
     }
@@ -271,8 +321,9 @@ impl Heads {
 
     /// The servers `channel_id`'s heads go to: its owner, when this server
     /// follows it, and every server holding an accepted share of it, when
-    /// this server owns it.
-    fn targets(&self, channel_id: &str) -> Vec<String> {
+    /// this server owns it. `None` when the shares could not be read: who
+    /// holds one is then unknown, not none.
+    fn targets(&self, channel_id: &str) -> Option<Vec<String>> {
         let mut targets: Vec<String> = self.owner_of(channel_id).into_iter().collect();
         match self
             .ctx
@@ -285,9 +336,12 @@ impl Heads {
                     .filter(|s| s.channel_id == channel_id)
                     .map(|s| s.peer_did),
             ),
-            Err(e) => tracing::warn!(channel_id, "listing a channel's shares: {e}"),
+            Err(e) => {
+                tracing::warn!(channel_id, "listing a channel's shares: {e}");
+                return None;
+            }
         }
-        targets
+        Some(targets)
     }
 
     /// Send `envelopes`, in order, on to every target but `from` that is a
@@ -309,7 +363,12 @@ impl Heads {
             })
             .collect();
         let now = tokio::time::Instant::now();
-        for target in self.targets(channel_id) {
+        // Shares unread: the owner, if any, still hears; a share-holder is
+        // reached by the next head or retry once they read again.
+        let targets = self
+            .targets(channel_id)
+            .unwrap_or_else(|| self.owner_of(channel_id).into_iter().collect());
+        for target in targets {
             if from.is_some_and(|f| jig_pipeline::handshake::same_did(f, &target))
                 || crate::v0_0_2_federation::configured_peer(&self.federation, &target).is_none()
             {
@@ -331,11 +390,14 @@ impl Heads {
             }
             if fork {
                 // Only the fork's own frames settle a held fork: an ordinary
-                // head carries none of its evidence.
+                // head carries none of its evidence. Queued is not received:
+                // a link that closes before writing what it queued loses it,
+                // so a fork not queued whole is held whole, and sent again
+                // whole. A peer takes again what it holds as a duplicate.
                 if unsent.is_empty() {
                     forwarded.forks.remove(&key);
                 } else {
-                    forwarded.hold(key, unsent);
+                    forwarded.hold(key, bodies.clone());
                 }
             }
         }
@@ -382,8 +444,12 @@ impl Heads {
             .map(|(k, b)| (k.clone(), b.clone()))
             .collect();
         for (key, bodies) in pending {
-            let still_a_target = self
-                .targets(&key.1)
+            // Shares unread: kept as it is until they read again. Only a
+            // share known to have ended drops what waits for it.
+            let Some(targets) = self.targets(&key.1) else {
+                continue;
+            };
+            let still_a_target = targets
                 .iter()
                 .any(|t| jig_pipeline::handshake::same_did(t, &key.0));
             if !still_a_target
@@ -396,10 +462,9 @@ impl Heads {
             if unsent.len() < bodies.len() {
                 forwarded.at.insert(key.clone(), now);
             }
+            // Whole, as in `forward`.
             if unsent.is_empty() {
                 forwarded.forks.remove(&key);
-            } else {
-                forwarded.forks.insert(key, unsent);
             }
         }
     }
@@ -438,6 +503,14 @@ impl Heads {
             );
         }
     }
+}
+
+/// The last head a peer was charged for ([`Heads::take_from_peer`]).
+struct Charged {
+    channel_id: String,
+    seq: u64,
+    hash: [u8; 32],
+    taken: bool,
 }
 
 /// What [`Heads::forward`] keeps between calls.
@@ -713,6 +786,75 @@ mod tests {
         assert_eq!(heads.verifications(), before);
     }
 
+    /// A peer's fork comes as two records at one `seq`: the second goes the
+    /// way the first went, uncharged, so a peer at its limit has both taken
+    /// or neither. A replay of one record is charged like any head.
+    #[tokio::test(start_paused = true)]
+    async fn a_peers_fork_pair_is_taken_or_refused_whole() {
+        let (state, channel, held) = sequencing().await;
+        let heads = Heads::new(
+            state.ingest_ctx.clone(),
+            Arc::new(state.config.federation.clone()),
+            state.peers.clone(),
+        );
+        let peer = Did::from_ed25519_pubkey(&[9; 32]);
+        let other = |n: u8| {
+            RecordSigner {
+                channel_id: channel.clone(),
+                key: &jig_core::crypto::ed25519::generate_signing_key(),
+                ingest_wall_ms: 1,
+                ingest_logical: 0,
+            }
+            .sign(
+                held.seq + 5,
+                &jig_pipeline::ingest_record::label_cid(&format!("b{n}")),
+                GENESIS_PREV,
+            )
+            .unwrap()
+            .cose_bytes()
+            .unwrap()
+        };
+        let duplicate = held.cose_bytes().unwrap();
+        // One token left.
+        for _ in 0..PEER_HEADS.burst as usize - 1 {
+            assert!(matches!(
+                heads.take_from_peer(&peer, &channel, &duplicate),
+                Taken::Checked(_)
+            ));
+        }
+        // Its last token takes the first record, and the second rides on it.
+        let (a, b) = (other(1), other(2));
+        assert!(matches!(
+            heads.take_from_peer(&peer, &channel, &a),
+            Taken::Checked(_)
+        ));
+        assert!(matches!(
+            heads.take_from_peer(&peer, &channel, &b),
+            Taken::Checked(_)
+        ));
+        // Out of tokens: a pair is refused whole, even once a token is back
+        // for the second.
+        let (c, d) = (other(3), other(4));
+        assert!(matches!(
+            heads.take_from_peer(&peer, &channel, &c),
+            Taken::RateLimited(_)
+        ));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(matches!(
+            heads.take_from_peer(&peer, &channel, &d),
+            Taken::RateLimited(_)
+        ));
+        // With tokens back, a replay is charged: one pass per charged head.
+        assert!(matches!(
+            heads.take_from_peer(&peer, &channel, &c),
+            Taken::Checked(_)
+        ));
+        assert!(matches!(
+            heads.take_from_peer(&peer, &channel, &c),
+            Taken::Checked(_)
+        ));
+    }
+
     /// A head past the chain goes on to the servers holding a share of the
     /// channel that are configured peers, on links that take heads, never
     /// back to whoever sent it, and at most once every [`FORWARD_EVERY`] per
@@ -904,6 +1046,19 @@ mod tests {
         heads.retry_pending();
         assert_eq!(heads.pending_forks(), 0);
         assert_eq!(heads_in(&mut inbox), 2);
+
+        // Room for one: the first record is queued, and the fork is held
+        // whole, not the rest of it. Queued is not received: retried, both
+        // go again.
+        for _ in 0..PEER_QUEUE - 1 {
+            takes.send("filler", Vec::new()).unwrap();
+        }
+        heads.forward(&channel, &fork, None, true);
+        assert_eq!(heads.pending_forks(), 1);
+        assert_eq!(heads_in(&mut inbox), 1);
+        heads.retry_pending();
+        assert_eq!(heads.pending_forks(), 0);
+        assert_eq!(heads_in(&mut inbox), 2, "both records, again");
 
         // Held for a peer whose share has since ended: dropped, not sent.
         for _ in 0..PEER_QUEUE {
