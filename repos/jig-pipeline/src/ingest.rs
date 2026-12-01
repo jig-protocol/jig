@@ -815,7 +815,7 @@ pub async fn ingest(
         _ => None,
     };
     // JEP-0005 rule 7b: a key link moves the old DID's standing to its
-    // author. What it may move is judged here, against the chain as it
+    // author. What it may move is judged below, against the chain as it
     // stands; the write gate then takes it from anyone.
     if kind == BlockKind::KeyLink
         && let Some(chan) = resolved_channel.as_ref()
@@ -824,13 +824,6 @@ pub async fn ingest(
         return Err(IngestError::MlsKeyLinkUnsupported {
             slug: chan.slug.clone(),
         });
-    }
-    if kind == BlockKind::KeyLink
-        && let Some(chan) = resolved_channel.as_ref()
-        && let Err(detail) =
-            crate::roles::check_key_link(&ctx.store, chan, &manifest, sender.as_str())?
-    {
-        return Err(IngestError::KeyLinkRefused { detail });
     }
     // A channel another server sequences takes its blocks only from that
     // server, with that server's records (`crate::follow`): this server never
@@ -866,6 +859,16 @@ pub async fn ingest(
             channel_id: chan.id.clone(),
             sequencer: chan.sequencer_did.clone(),
         });
+    }
+    // JEP-0005 rule 7b, past the carried-channel return: a carried
+    // channel's key link is relayed and judged by its sequencer, against
+    // the whole chain; this server's copy may be behind it.
+    if kind == BlockKind::KeyLink
+        && let Some(chan) = resolved_channel.as_ref()
+        && let Err(detail) =
+            crate::roles::check_key_link(&ctx.store, chan, &manifest, sender.as_str())?
+    {
+        return Err(IngestError::KeyLinkRefused { detail });
     }
     // Step 3b': the channel's tier (JEP-0014). It is fixed for the channel's
     // life, so nothing promotes a channel (rule 2); a frozen channel takes
@@ -6523,6 +6526,46 @@ mod tests {
         )
         .await
         .expect("role-assign on an mls channel");
+    }
+
+    /// A key link into a channel another server sequences is that server's
+    /// to judge (JEP-0005 rule 7b): this server's copy of the chain may be
+    /// behind, so it relays the link rather than refuse it.
+    #[tokio::test]
+    async fn a_key_link_on_a_carried_channel_is_relayed_not_judged() {
+        let ctx = test_ctx_allowing(&["channel-create", "key-link"]);
+        ctx.store
+            .adopt_local_sequencer(&ctx.server_did.to_did_jig_string())
+            .unwrap();
+        let (owner, owner2) = (person(), person());
+        let chan = crate::ingest_record::label_cid("carried");
+        ctx.store
+            .upsert_channel(&crate::persist::StoredChannel {
+                id: chan.clone(),
+                slug: "#carried".to_string(),
+                visibility: "open".to_string(),
+                created_at: 0,
+                // The owner this server last saw; `owner` took it over in
+                // history this server has not read yet.
+                owner_did: "did:jig:zFarOwner".to_string(),
+                suite: "none".to_string(),
+                sequencer_did: did_of(&random_signing_key()),
+                co_owners: Vec::new(),
+                tiering: crate::persist::ChannelTiering::current("open", "none"),
+            })
+            .unwrap();
+        // By this server's copy, `owner` has no standing to move.
+        let linked = plain(
+            &ctx,
+            &owner2,
+            BlockKind::KeyLink,
+            key_link(&owner, &owner2, &chan, None),
+        )
+        .await;
+        assert!(
+            matches!(linked, Err(IngestError::CarriedChannel { .. })),
+            "{linked:?}"
+        );
     }
 
     /// JEP-0005 rule 7b: an encrypted channel takes no key link until the

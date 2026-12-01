@@ -1123,8 +1123,12 @@ impl ChannelChain {
         result
     }
 
-    /// Whether `bundle_b64` is `record`'s own block, verified: what lets a
-    /// record fill a run of unread history.
+    /// Whether `bundle_b64` is `record`'s own block, read far enough to say
+    /// it is no key link it cannot vouch for: what lets a record fill a run
+    /// of unread history. The CID covers the block's kind, so an unsigned
+    /// block of another kind (one from before signed delivery) is read; an
+    /// unsigned key link is not, nor a block that does not open or is
+    /// another record's.
     fn block_of(record: &IngestRecord, bundle_b64: &str, sig_b64: Option<&str>) -> bool {
         crate::open::open(&crate::DeliveredBlock {
             bundle_b64: bundle_b64.to_string(),
@@ -1134,7 +1138,9 @@ impl ChannelChain {
             ingest: None,
         })
         .is_ok_and(|o| {
-            o.cid == record.block_cid && o.authenticity == crate::open::Authenticity::Verified
+            o.cid == record.block_cid
+                && (o.manifest.kind != Some(jig_core::BlockKind::KeyLink)
+                    || o.authenticity == crate::open::Authenticity::Verified)
         })
     }
 
@@ -1829,6 +1835,70 @@ mod tests {
                 Err(ChainBreak::BadMove { .. })
             ));
         }
+    }
+
+    /// A block of another kind delivered unsigned (one from before signed
+    /// delivery) is read: its CID fixes its kind, so it is no key link, and
+    /// a move after it is judged, live or not, and also when it fills a
+    /// live gap below the move.
+    #[test]
+    fn an_unsigned_block_of_another_kind_does_not_hold_a_move() {
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let (owner, new) = (generate_signing_key(), generate_signing_key());
+        let mut server = Seq::new();
+        let old = server.did();
+        let create = server.push("bafyCreate", 10);
+        let (b1_bundle, _, b1_cid) = text_block("b1");
+        let b1 = server.push_cid(&b1_cid, 20);
+        let (bundle, sig) = move_block(&server, &new, &owner);
+        server.key = new.clone();
+        let set = server.push("set", 30);
+        let start = || {
+            let mut chain = ChannelChain::new(&label_cid("bafyCreate"), &old, None)
+                .with_owners(vec![did(&owner)]);
+            assert_eq!(chain.accept(&create, None), Ok(Step::Next));
+            chain
+        };
+        for live in [false, true] {
+            let mut chain = start();
+            let step = match live {
+                false => chain.accept_block(&b1, Some(&b1_cid), &b1_bundle, None),
+                true => chain.accept_block_live(&b1, Some(&b1_cid), &b1_bundle, None),
+            };
+            assert_eq!(step, Ok(Step::Next));
+            assert!(chain.head().unwrap().gaps.is_empty());
+            assert_eq!(
+                chain.accept_block(&set, None, &bundle, Some(&sig)),
+                Ok(Step::Next)
+            );
+        }
+        // Skipped live, then filled in unsigned: the gap closes.
+        let mut server = Seq::new();
+        let old = server.did();
+        let create = server.push("bafyCreate", 10);
+        let b1 = server.push_cid(&b1_cid, 20);
+        let b2 = server.push("b2", 25);
+        let (bundle, sig) = move_block(&server, &new, &owner);
+        server.key = new.clone();
+        let set = server.push("set", 30);
+        let mut chain =
+            ChannelChain::new(&label_cid("bafyCreate"), &old, None).with_owners(vec![did(&owner)]);
+        assert_eq!(chain.accept_live(&create, None), Ok(Step::Next));
+        assert_eq!(
+            chain.accept_live(&b2, None),
+            Ok(Step::Gap { from: 1, to: 2 })
+        );
+        assert_eq!(
+            chain.accept_block(&b1, Some(&b1_cid), &b1_bundle, None),
+            Ok(Step::Behind)
+        );
+        assert!(chain.head().unwrap().gaps.is_empty());
+        assert_eq!(
+            chain.accept_block_live(&set, None, &bundle, Some(&sig)),
+            Ok(Step::Next)
+        );
     }
 
     /// A key link delivered unsigned right after a live gap is unread too:
