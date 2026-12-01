@@ -176,6 +176,17 @@ impl ReadIn<'_> {
     }
 }
 
+/// What [`Session::discard_join_if`] found of the join it was asked to drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinDiscard {
+    /// Still pending as read: dropped, with its group.
+    Discarded,
+    /// Settled meanwhile (its echo was read): its group is kept.
+    Settled,
+    /// Another join was sent meanwhile: left pending, not yet known.
+    AnotherPending,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Groups {
     /// `server|slug` → hex group id.
@@ -690,21 +701,22 @@ impl Session {
 
     /// [`Self::discard_join`], only if the join pending for `server`/`slug`
     /// is still `cid`: read and dropped under one lock, so a join another
-    /// process sharing this device's state saw land in the meantime (it read
-    /// the echo and settled it) keeps its group. Whether it discarded.
-    pub fn discard_join_if(&self, server: &str, slug: &str, cid: &str) -> Result<bool> {
+    /// process sharing this device's state settled in the meantime (it read
+    /// the echo) keeps its group, and one it sent since is left pending.
+    pub fn discard_join_if(&self, server: &str, slug: &str, cid: &str) -> Result<JoinDiscard> {
         let key = group_key(server, slug);
-        self.with_member(|m, g| {
-            if g.joining.get(&key).map(String::as_str) != Some(cid) {
-                return Ok(false);
+        self.with_member(|m, g| match g.joining.get(&key).map(String::as_str) {
+            None => Ok(JoinDiscard::Settled),
+            Some(pending) if pending != cid => Ok(JoinDiscard::AnotherPending),
+            Some(_) => {
+                if let Some(gid) = group_of(g, &key) {
+                    g.refused(&gid);
+                    m.forget(&gid)?;
+                }
+                g.drop_group(&key);
+                g.joining.remove(&key);
+                Ok(JoinDiscard::Discarded)
             }
-            if let Some(gid) = group_of(g, &key) {
-                g.refused(&gid);
-                m.forget(&gid)?;
-            }
-            g.drop_group(&key);
-            g.joining.remove(&key);
-            Ok(true)
         })
     }
 
@@ -2803,17 +2815,36 @@ mod tests {
             .unwrap();
         bob.join_sent(SERVER, "#open", "the join").unwrap();
         elsewhere.join_landed(SERVER, "#open").unwrap();
-        assert!(!bob.discard_join_if(SERVER, "#open", "the join").unwrap());
+        assert_eq!(
+            bob.discard_join_if(SERVER, "#open", "the join").unwrap(),
+            JoinDiscard::Settled
+        );
         assert!(bob.has_group(SERVER, "#open").unwrap());
 
-        // Still pending as read: dropped.
+        // Another join sent meanwhile: left pending, its group kept.
         let other = alice.create_group(SERVER, "#other").unwrap();
         bob.prepare_join(SERVER, "#other", &other.group_info)
             .unwrap();
         bob.join_sent(SERVER, "#other", "another join").unwrap();
-        assert!(
+        elsewhere
+            .join_sent(SERVER, "#other", "a later join")
+            .unwrap();
+        assert_eq!(
             bob.discard_join_if(SERVER, "#other", "another join")
-                .unwrap()
+                .unwrap(),
+            JoinDiscard::AnotherPending
+        );
+        assert!(bob.has_group(SERVER, "#other").unwrap());
+        assert_eq!(
+            bob.join_unconfirmed(SERVER, "#other").unwrap().as_deref(),
+            Some("a later join")
+        );
+
+        // Still pending as read: dropped.
+        assert_eq!(
+            bob.discard_join_if(SERVER, "#other", "a later join")
+                .unwrap(),
+            JoinDiscard::Discarded
         );
         assert!(!bob.has_group(SERVER, "#other").unwrap());
         assert_eq!(bob.join_unconfirmed(SERVER, "#other").unwrap(), None);
