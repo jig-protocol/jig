@@ -2808,6 +2808,55 @@ mod tests {
         assert_eq!(next.seq, record.seq + 1);
     }
 
+    /// A move the old sequencer fails to take for a store error is taken
+    /// again there, without waiting for a new connection to bring it again
+    /// (JEP-0005 rule 11a).
+    #[tokio::test]
+    async fn a_move_the_old_sequencer_fails_to_store_is_taken_again() {
+        let p = pair(OfferPolicy::Accept).await;
+        let channel = p.shared(1).await;
+        p.follows.stream.pull_all();
+        p.caught_up(&channel).await;
+        let new = p.follower.server_did.to_did_jig_string();
+        let (status, body) = ask_move_accept(&p.follower, &channel, &p.user, &new).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let moved: MoveAcceptBody = serde_json::from_value(body).unwrap();
+        let set = jig_core::sequencer_move::SequencerSet {
+            channel_id: channel.clone(),
+            sequencer: moved.sequencer.clone(),
+            head: jig_core::sequencer_move::CitedHead {
+                seq: moved.head_seq,
+                hash: hex::decode(&moved.head_hash).unwrap().try_into().unwrap(),
+            },
+            accept: ContractAccept::from_envelope(
+                &base64::engine::general_purpose::STANDARD
+                    .decode(&moved.accept)
+                    .unwrap(),
+            )
+            .unwrap(),
+            reinstalls: vec![],
+        };
+        // The old sequencer's store refuses the move's first write.
+        let old = &p.owner.ingest_ctx.store;
+        old.execute_for_tests(
+            "CREATE TRIGGER no_moves BEFORE INSERT ON channel_moves
+             BEGIN SELECT RAISE(ABORT, 'refused for the test'); END;",
+        )
+        .unwrap();
+        let meta = serde_json::Value::Object(set.to_metadata().into_iter().collect());
+        post(&p.follower, &p.user, BlockKind::SequencerSet, meta)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(old.channel_moves(&channel).unwrap().is_empty());
+        old.execute_for_tests("DROP TRIGGER no_moves;").unwrap();
+        // Taken on the same connection, from the try again.
+        eventually("the move at the old sequencer", || {
+            (!old.channel_moves(&channel).unwrap().is_empty()).then_some(())
+        })
+        .await;
+    }
+
     /// A move reaches the servers that were away when it landed (JEP-0005
     /// rule 11a), without the decider sending it again while they are away:
     /// the sequencer it moved from on each new connection, and a follower
