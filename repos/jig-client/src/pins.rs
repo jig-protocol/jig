@@ -1920,6 +1920,7 @@ mod tests {
             moves: Vec::new(),
             key_links: Vec::new(),
             gaps: Vec::new(),
+            owners_unknown_from: None,
             recent: Default::default(),
         };
         assert!(
@@ -2573,6 +2574,7 @@ mod tests {
             }],
             key_links: Vec::new(),
             gaps: Vec::new(),
+            owners_unknown_from: None,
             recent: Default::default(),
         };
         pins.advance_chain("wss://a", "bafyteam", &head).unwrap();
@@ -2773,6 +2775,7 @@ mod tests {
             moves: Vec::new(),
             key_links: Vec::new(),
             gaps: Vec::new(),
+            owners_unknown_from: None,
             recent: Default::default(),
         };
         pins.check_channel(
@@ -3051,6 +3054,7 @@ mod tests {
             moves: Vec::new(),
             key_links: Vec::new(),
             gaps: Vec::new(),
+            owners_unknown_from: None,
             recent: Default::default(),
         };
         assert!(pins.advance_chain(server, "bafyCarried", &head).unwrap());
