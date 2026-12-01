@@ -289,11 +289,24 @@ impl Heads {
 
     /// The server that sequences `channel_id`, when it is not this one.
     fn owner_of(&self, channel_id: &str) -> Option<String> {
-        let channel = self.ctx.store.get_channel_by_id(channel_id).ok()??;
+        self.read_owner_of(channel_id).ok().flatten()
+    }
+
+    /// [`Self::owner_of`], with a failed read kept apart from a channel this
+    /// server sequences or does not hold.
+    fn read_owner_of(&self, channel_id: &str) -> Result<Option<String>, ()> {
+        let channel = match self.ctx.store.get_channel_by_id(channel_id) {
+            Ok(Some(channel)) => channel,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                tracing::warn!(channel_id, "reading a channel's owner: {e}");
+                return Err(());
+            }
+        };
         let local = self.ctx.store.local_sequencer();
-        (!channel.sequencer_did.is_empty()
+        Ok((!channel.sequencer_did.is_empty()
             && !jig_pipeline::handshake::same_did(&channel.sequencer_did, local))
-        .then_some(channel.sequencer_did)
+        .then_some(channel.sequencer_did))
     }
 
     /// A follower handed a head past its chain asks the owner for what it is
@@ -321,10 +334,10 @@ impl Heads {
 
     /// The servers `channel_id`'s heads go to: its owner, when this server
     /// follows it, and every server holding an accepted share of it, when
-    /// this server owns it. `None` when the shares could not be read: who
-    /// holds one is then unknown, not none.
+    /// this server owns it. `None` when the channel or its shares could not
+    /// be read: who should hear is then unknown, not no one.
     fn targets(&self, channel_id: &str) -> Option<Vec<String>> {
-        let mut targets: Vec<String> = self.owner_of(channel_id).into_iter().collect();
+        let mut targets: Vec<String> = self.read_owner_of(channel_id).ok()?.into_iter().collect();
         match self
             .ctx
             .store
