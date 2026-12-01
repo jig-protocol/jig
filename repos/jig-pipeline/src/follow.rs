@@ -2199,6 +2199,62 @@ mod tests {
         assert_eq!(evidence[0].offered, owner.sent[1].record);
     }
 
+    /// A head kept at S, then replaced by one at S+1 that chains to it, and
+    /// then another record landing at S: nothing is compared at S, since only
+    /// the highest head is kept, but the chain that record starts cannot meet
+    /// the kept head at S+1, so the fork is kept there once the chain reaches it.
+    #[tokio::test]
+    async fn a_fork_under_a_replaced_head_is_kept_where_the_chain_meets_the_kept_one() {
+        let mut owner = Owner::new().await;
+        owner.text("one").await;
+        owner.text("two").await;
+        owner.text("three").await;
+        let follower = owner.follower();
+        take(&follower, &owner, &owner.sent[0]).await.unwrap();
+
+        let block = |body: &str| {
+            signed(
+                &owner.user,
+                BlockKind::TextRender,
+                serde_json::json!({"channel_id": owner.channel, "body": body}),
+            )
+        };
+        let genesis = IngestRecord::decode(&owner.sent[0].record).unwrap();
+        let head_1 =
+            IngestRecord::decode(&owner.sign_at(&block("other one"), 1, genesis.hash())).unwrap();
+        let head_2 =
+            IngestRecord::decode(&owner.sign_at(&block("other two"), 2, head_1.hash())).unwrap();
+        for (head, seq) in [(&head_1, 1), (&head_2, 2)] {
+            assert!(matches!(
+                follower
+                    .store
+                    .check_head(&owner.channel, &head.cose_bytes().unwrap())
+                    .unwrap(),
+                crate::heads::HeadCheck::Ahead { seq: s, advanced: true } if s == seq
+            ));
+        }
+
+        // The owner's own record at 1 lands: the head kept there was replaced.
+        take(&follower, &owner, &owner.sent[1]).await.unwrap();
+        assert!(
+            follower
+                .store
+                .chain_evidence(&owner.channel)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Its record at 2 chains to that one, not to the kept head.
+        match take(&follower, &owner, &owner.sent[2]).await {
+            Err(FollowError::Fork { seq: 2, .. }) => {}
+            other => panic!("a fork: {other:?}"),
+        }
+        let evidence = follower.store.chain_evidence(&owner.channel).unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(IngestRecord::decode(&evidence[0].held).unwrap(), head_2);
+        assert_eq!(evidence[0].offered, owner.sent[2].record);
+    }
+
     #[tokio::test]
     async fn a_block_whose_effect_fails_lands_nothing() {
         let mut owner = Owner::new().await;
