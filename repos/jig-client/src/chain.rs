@@ -290,6 +290,7 @@ impl ChainHead {
         next.moves = self.moves.clone();
         next.key_links = self.key_links.clone();
         next.gaps = self.gaps.clone();
+        next.owners_unknown_from = self.owners_unknown_from;
         // A head pinned before the ring was kept has none: start it at the
         // head itself, so the record this device last verified stays in it.
         if self.recent.is_empty()
@@ -1080,10 +1081,14 @@ impl ChannelChain {
     ) -> Result<Step, ChainBreak> {
         let link = self.key_link_in(record, bundle_b64, sig_b64);
         let Some(moved) = self.move_in(record, bundle_b64, sig_b64)? else {
-            self.reading_block = Self::block_of(record, bundle_b64, sig_b64);
+            let read = Self::block_of(record, bundle_b64, sig_b64);
+            self.reading_block = read;
             let result = step(self);
             self.reading_block = false;
             self.keep_key_link(record, link);
+            if !read && let Ok(Step::Next | Step::Gap { .. }) = result {
+                self.mark_unread(record);
+            }
             return result;
         };
         let saved = self.head.clone();
@@ -1396,12 +1401,21 @@ impl ChannelChain {
     /// ([`Self::accept_block`] below the head); until then no move after it
     /// is taken ([`ChainBreak::MoveUnverified`]).
     pub fn accept_unverified(&mut self, record: &IngestRecord) -> Result<Step, ChainBreak> {
-        let prev = self.head.as_ref().map(|h| h.hash.clone());
         let step = self.accept(record, None)?;
-        if step == Step::Next
-            && let Some(head) = self.head.as_mut()
+        if step == Step::Next {
+            self.mark_unread(record);
+        }
+        Ok(step)
+    }
+
+    /// Keep `record`, if the head is now at it, as unread history: a run of
+    /// its own, or the end of the run the record before it was read into.
+    fn mark_unread(&mut self, record: &IngestRecord) {
+        let hash = hex::encode(record.hash());
+        if let Some(head) = self.head.as_mut()
+            && head.seq == record.seq
+            && head.hash == hash
         {
-            let hash = hex::encode(record.hash());
             match head.gaps.last_mut() {
                 // The run the record before this one was read into.
                 Some(run) if run.to == record.seq && run.end == record.prev => {
@@ -1417,14 +1431,13 @@ impl ChannelChain {
                         start: record.seq,
                         from: record.seq,
                         to: record.seq + 1,
-                        prev: prev.unwrap_or_else(|| hex::encode(GENESIS_PREV)),
+                        prev: record.prev.clone(),
                         end: hash,
                         links: Vec::new(),
                     });
                 }
             }
         }
-        Ok(step)
     }
 }
 
@@ -1764,6 +1777,100 @@ mod tests {
                 ),
             }
         }
+    }
+
+    /// A key link delivered without a signature that verifies is not read:
+    /// its record is in the chain as unread history, and no move after it is
+    /// taken, not even the owner's the chain was given (JEP-0005 rules 7b and
+    /// 11a), live or not.
+    #[test]
+    fn a_key_link_delivered_unsigned_is_unread_history() {
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let (owner, rotated, new) = (
+            generate_signing_key(),
+            generate_signing_key(),
+            generate_signing_key(),
+        );
+        let mut server = Seq::new();
+        let old = server.did();
+        let create = server.push("bafyCreate", 10);
+        let (link_bundle, link_sig, link_cid, _) = key_link_block(&owner, &rotated);
+        let linked = server.push_cid(&link_cid, 20);
+        let (bundle, sig) = move_block(&server, &new, &owner);
+        server.key = new.clone();
+        let set = server.push("set", 30);
+        let hole = Err(ChainBreak::MoveUnverified {
+            seq: set.seq,
+            from: linked.seq,
+            to: set.seq,
+        });
+        for live in [false, true] {
+            let mut chain = ChannelChain::new(&label_cid("bafyCreate"), &old, None)
+                .with_owners(vec![did(&owner)]);
+            assert_eq!(chain.accept(&create, None), Ok(Step::Next));
+            let step = match live {
+                false => chain.accept_block(&linked, Some(&link_cid), &link_bundle, None),
+                true => chain.accept_block_live(&linked, Some(&link_cid), &link_bundle, None),
+            };
+            assert_eq!(step, Ok(Step::Next));
+            assert_eq!(chain.accept_block(&set, None, &bundle, Some(&sig)), hole);
+            assert!(chain.moves().is_empty());
+            // Read with its signature, the link holds and the old owner's
+            // move is refused.
+            assert_eq!(
+                chain.accept_block(&linked, Some(&link_cid), &link_bundle, Some(&link_sig)),
+                Ok(Step::Behind)
+            );
+            assert_eq!(chain.owners_at(set.seq), [did(&rotated)]);
+            assert!(matches!(
+                chain.accept_block(&set, None, &bundle, Some(&sig)),
+                Err(ChainBreak::BadMove { .. })
+            ));
+        }
+    }
+
+    /// Owner history a chain lost stays lost as the head moves on, and
+    /// across a head saved and picked up again: no move after it is taken.
+    #[test]
+    fn owner_history_lost_stays_lost_past_later_records() {
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let (owner, new) = (generate_signing_key(), generate_signing_key());
+        let mut server = Seq::new();
+        let old = server.did();
+        let create = server.push("bafyCreate", 10);
+        let b1 = server.push("b1", 20);
+        let b2 = server.push("b2", 25);
+        let (bundle, sig) = move_block(&server, &new, &owner);
+        server.key = new.clone();
+        let set = server.push("set", 30);
+        let mut chain =
+            ChannelChain::new(&label_cid("bafyCreate"), &old, None).with_owners(vec![did(&owner)]);
+        assert_eq!(chain.accept(&create, None), Ok(Step::Next));
+        assert_eq!(chain.accept(&b1, None), Ok(Step::Next));
+        let mut lost = chain.head().cloned().unwrap();
+        lost.owners_unknown_from = Some(b1.seq);
+        let resume = |head: Option<ChainHead>| {
+            ChannelChain::new(&label_cid("bafyCreate"), &old, head).with_owners(vec![did(&owner)])
+        };
+        let mut chain = resume(Some(lost));
+        assert_eq!(chain.accept_live(&b2, None), Ok(Step::Next));
+        assert_eq!(chain.head().unwrap().owners_unknown_from, Some(b1.seq));
+        let hole = Err(ChainBreak::MoveUnverified {
+            seq: set.seq,
+            from: b1.seq,
+            to: b1.seq,
+        });
+        assert_eq!(
+            chain.accept_block_live(&set, None, &bundle, Some(&sig)),
+            hole
+        );
+        let mut resumed = resume(chain.head().cloned());
+        assert_eq!(resumed.accept_block(&set, None, &bundle, Some(&sig)), hole);
+        assert!(resumed.moves().is_empty());
     }
 
     /// A move delivered right after a live gap is not taken: the gap may

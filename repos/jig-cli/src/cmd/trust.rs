@@ -542,7 +542,7 @@ async fn check_chain_in(
         let before = chain.clone();
         match match bundle {
             Some((bundle, sig)) => chain.accept_block(record, block, bundle, sig.as_deref()),
-            None => chain.accept(record, block),
+            None => chain.accept_unverified(record),
         } {
             Ok(step) => Ok(Ok(step)),
             Err(ChainBreak::MoveUnverified { from, to, .. }) => Ok(Err((from, to))),
@@ -1963,6 +1963,25 @@ mod tests {
         .unwrap();
         assert_eq!(got, ChainCheck::Unfilled { from: 1, to: 2 });
         assert_eq!(head_seq(&path), Some(1));
+        let pins = Pins::load(&path).unwrap();
+        assert_eq!(pins.moved_to(SERVER, &label_cid("bafyCreate")), None);
+
+        // Record 1 delivered in the same check but without its block: the
+        // same.
+        let bare = tempfile::tempdir().unwrap();
+        let path = pinned(bare.path(), &key, Some(&r0));
+        let got = check_chain_in(
+            &path,
+            &who,
+            None,
+            SERVER,
+            "#ops",
+            &[r1.clone(), r2.clone()],
+            &bundles,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, ChainCheck::Unfilled { from: 1, to: 2 });
         let pins = Pins::load(&path).unwrap();
         assert_eq!(pins.moved_to(SERVER, &label_cid("bafyCreate")), None);
 
