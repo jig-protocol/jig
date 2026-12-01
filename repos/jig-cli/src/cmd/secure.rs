@@ -214,6 +214,8 @@ pub async fn connect_pinned(server: &str, identity: Identity) -> Result<Client> 
             .map(|p| p.links.clone())
             .unwrap_or_default(),
         carried: pins.carried_signers(server),
+        stopped: pins.stopped_channels(),
+        on_channel_fork: Some(crate::cmd::trust::channel_fork_hook(server)),
     };
     let client = Client::connect_with_options(server, identity, options)
         .await

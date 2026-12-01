@@ -69,6 +69,13 @@ pub struct Bundle {
     /// signed under an earlier DID.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub key_links: Vec<String>,
+    /// The channel whose owner signed the proof, when the records came from
+    /// a server that carries the channel for its owner: `server_did` is then
+    /// the owner's DID, `server` only carried them, and the bundle stops the
+    /// channel, never the server ([`crate::pins::ChannelStop`]). The proof
+    /// must be of this channel. `None` for a contradiction of the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
 }
 
 /// Server-signed items that contradict each other, whoever presents them.
@@ -137,6 +144,19 @@ pub fn verify(bundle: &Bundle) -> Result<Checked, BundleError> {
             server_did: bundle.server_did.clone(),
             reason,
         })?;
+    }
+    if let Some(channel) = &bundle.channel_id {
+        let of = match &bundle.proof {
+            Some(Proof::Chain(proof)) => Some(&proof.channel_id),
+            Some(Proof::Reordered(proof)) => Some(&proof.record.channel_id),
+            _ => None,
+        };
+        if of != Some(channel) {
+            return Err(BundleError::Proof(format!(
+                "the bundle is against channel {channel}'s owner and its proof is not a fork of \
+                 that channel"
+            )));
+        }
     }
     let proven = match &bundle.proof {
         None => None,
@@ -589,6 +609,7 @@ mod tests {
             items: vec![],
             proof,
             key_links: Vec::new(),
+            channel_id: None,
         }
     }
 
@@ -727,6 +748,48 @@ mod tests {
                 matches!(verify(&against(key_links)), Err(BundleError::Proof(_))),
                 "an unlinked signer proves nothing"
             );
+        }
+    }
+
+    /// A bundle against a channel's owner holds only a fork of that channel.
+    #[test]
+    fn a_channel_bundle_holds_only_a_fork_of_its_channel() {
+        use crate::chain::ChainProof;
+        use jig_pipeline::ingest_record::{GENESIS_PREV, RecordSigner, label_cid};
+        let owner = jig_core::crypto::ed25519::generate_signing_key();
+        let channel = label_cid("bafyCreate");
+        let sign = |seq: u64, block: &str, prev: [u8; 32]| {
+            RecordSigner {
+                channel_id: channel.clone(),
+                key: &owner,
+                ingest_wall_ms: 1_000,
+                ingest_logical: 0,
+            }
+            .sign(seq, &label_cid(block), prev)
+            .unwrap()
+        };
+        let r0 = sign(0, "bafyCreate", GENESIS_PREV);
+        let proof = Proof::Chain(Box::new(ChainProof {
+            channel_id: channel.clone(),
+            sequencer: did_of(&owner),
+            head: Some(sign(1, "b1", r0.hash())),
+            record: sign(1, "bOther", r0.hash()),
+        }));
+        let against = |channel_id: &str, proof: Option<Proof>| Bundle {
+            channel_id: Some(channel_id.to_string()),
+            ..bundle(&owner, proof)
+        };
+        assert!(
+            verify(&against(&channel, Some(proof.clone())))
+                .unwrap()
+                .proven
+                .is_some()
+        );
+        for wrong in [
+            against(&label_cid("bafyElse"), Some(proof)),
+            against(&channel, None),
+        ] {
+            assert!(matches!(verify(&wrong), Err(BundleError::Proof(_))));
         }
     }
 

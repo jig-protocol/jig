@@ -306,6 +306,19 @@ pub struct StickyRefusal {
     pub at_ms: u64,
 }
 
+/// Why a channel's history is refused on this device: its owner signed two
+/// records that cannot both hold, shown by records another server carried
+/// (JEP-0002 rule 16). The server that carried them is not refused for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelStop {
+    /// The bundle that shows it ([`crate::evidence::EvidenceStore`] id).
+    pub bundle: String,
+    /// The owner whose records fork, as the bundle names it.
+    pub owner_did: String,
+    pub reason: String,
+    pub at_ms: u64,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PinFile {
     #[serde(default)]
@@ -315,6 +328,12 @@ struct PinFile {
     /// its refusal: only [`Pins::accept_server`] does.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     refused: BTreeMap<String, StickyRefusal>,
+    /// Channels stopped after their owner signed a fork of their history, by
+    /// channel id, whichever server carried the records that showed it. Kept
+    /// apart from `servers`: the stop holds on every server, the owner's own
+    /// included, and only [`Pins::accept_channel`] lifts it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    stopped: BTreeMap<String, ChannelStop>,
     /// Name pins (JEP-0004 rule 17), one per [`NameKey`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     names: Vec<NamePinEntry>,
@@ -988,6 +1007,40 @@ impl Pins {
             }
             file.refused.insert(key, refusal);
             Ok(((), true))
+        })
+    }
+
+    /// Why the channel `channel_id` is stopped, if it is: its owner signed a
+    /// fork of its history. Its history is refused from every server until
+    /// [`Self::accept_channel`].
+    pub fn channel_stop(&self, channel_id: &str) -> Option<&ChannelStop> {
+        self.file.stopped.get(channel_id)
+    }
+
+    /// The channels stopped on this device, by channel id.
+    pub fn stopped_channels(&self) -> std::collections::HashSet<String> {
+        self.file.stopped.keys().cloned().collect()
+    }
+
+    /// Stop `channel_id` from now on. A second fork keeps the first stop,
+    /// which is what its user has to answer.
+    pub fn stop_channel(&mut self, channel_id: &str, stop: ChannelStop) -> Result<(), PinError> {
+        self.update(|file| {
+            if file.stopped.contains_key(channel_id) {
+                return Ok(((), false));
+            }
+            file.stopped.insert(channel_id.to_string(), stop);
+            Ok(((), true))
+        })
+    }
+
+    /// Lift the stop on `channel_id` (`jig trust accept --channel`),
+    /// returning it.
+    pub fn accept_channel(&mut self, channel_id: &str) -> Result<Option<ChannelStop>, PinError> {
+        self.update(|file| {
+            let lifted = file.stopped.remove(channel_id);
+            let changed = lifted.is_some();
+            Ok((lifted, changed))
         })
     }
 

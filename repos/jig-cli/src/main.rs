@@ -425,6 +425,12 @@ enum TrustAction {
     /// Connect to `server` again after it signed a contradiction. Its pins
     /// stay, and it is held to them.
     Accept { server: String },
+    /// Read a channel again after its owner signed a fork of its history.
+    /// The evidence is kept.
+    AcceptChannel {
+        /// The channel's id (the CID of its creation block).
+        channel: String,
+    },
     /// What this device pinned for a server, and the server's manifest log.
     Show {
         /// The server; the configured one when omitted.
@@ -999,6 +1005,7 @@ async fn run() -> Result<()> {
                 EvidenceAction::Import { file } => cmd::trust::evidence_import(&file)?,
             },
             TrustAction::Accept { server } => cmd::trust::accept_server(&server)?,
+            TrustAction::AcceptChannel { channel } => cmd::trust::accept_channel(&channel)?,
             TrustAction::Show { server } => {
                 let server = match server {
                     Some(s) => s,

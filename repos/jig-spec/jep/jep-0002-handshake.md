@@ -266,7 +266,12 @@ Draft. Field names are provisional. The design behind this revision is
     that DID to the one the pin holds. Frames are not signed, so
     a frame the welcome did not allow is kept as evidence but does not cause it. Timeouts,
     closed connections and malformed frames never do, and neither does evidence imported
-    from others.
+    from others. Records of a channel a server carries for its owner (JEP-0005) are the
+    owner's: two of them that cannot both hold are the owner's contradiction, not the
+    server's. The bundle then names the channel and is held against the owner's DID, and
+    the client MUST refuse that channel's history from every server, the owner's own
+    included, until the user accepts it again. It MUST NOT refuse the server that carried
+    the records for it.
 17. A nameserver's list of abandoned or compromised servers is advisory. It MUST NOT
     override the sequencer an owner names in `sequencer-set`.
 
