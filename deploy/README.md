@@ -934,6 +934,22 @@ formerly stalled position. A client that holds caught-up history to the
 channel's chain (#414) warns that the history is not whole there. Nothing is
 lost: upgrading again reads them.
 
+## A carried channel that moved to a server you have not listed
+
+A channel's owner can move it to another sequencer (JEP-0005 rule 11a). A
+server that follows the channel takes its records only from a configured
+peer, so it waits if the new sequencer is not in its `[federation] peers`.
+The owner's signature on the move does not change that.
+
+While it waits, it asks the new sequencer for nothing. It logs a warning
+naming the channel and the new sequencer's DID, once per channel and move.
+`jig-server contracts list` shows the same as a `needs peer: channel …` line.
+
+To follow the move, add that server as a peer and restart. The next pull
+asks it for the records up to the move, and the line goes away.
+
+---
+
 ## Gotchas worth knowing before they cost you an evening
 
 - **Which release is running.** From v0.2.0-alpha.4, the first published release
