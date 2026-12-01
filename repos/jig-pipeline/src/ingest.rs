@@ -6699,6 +6699,109 @@ mod tests {
             .expect("an open channel takes the post");
     }
 
+    /// #501 against #517's gate: a `member-remove` is judged on the membership
+    /// it reads, then lands as a plain delete. A re-add of the same DID that
+    /// landed between the two would be deleted with the old membership. The
+    /// remove holds the channel's gate exclusive from its check through its
+    /// landing, so the re-add, started while the remove is about to land,
+    /// waits, lands after it, and survives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_remove_racing_a_readd_of_the_same_did_leaves_the_readd() {
+        let ctx = test_ctx_allowing(&["member-add", "member-remove"]);
+        let owner = random_signing_key();
+        let member = random_signing_key();
+        let member_did = did_of(&member);
+        let chan = seed_channel_owned_by(&ctx, "#hello", &did_of(&owner));
+        let local = || IngestSource::LocalClient {
+            conn_id: 1,
+            tiers: true,
+        };
+        let join = |nonce: &str| {
+            build_bundle_parts_with_meta(
+                &member,
+                BlockKind::MemberAdd,
+                &[
+                    ("channel", "#hello"),
+                    ("member_did", &member_did),
+                    ("nonce", nonce),
+                ],
+            )
+        };
+        // In, then out: the remove below is judged on no membership at all.
+        let (m, c, sig) = join("first");
+        let first = do_ingest(&ctx, m, c, sig, local()).await.unwrap();
+        let (m, c, sig) = build_bundle_parts_with_meta(
+            &member,
+            BlockKind::MemberRemove,
+            &[
+                ("channel", "#hello"),
+                ("member_did", &member_did),
+                (crate::authorize_write::ENDS_KEY, &first),
+            ],
+        );
+        do_ingest(&ctx, m, c, sig, local()).await.unwrap();
+        assert!(!ctx.store.is_member("#hello", &member_did).unwrap());
+
+        // The owner's remove of the DID, checked against that. At its landing
+        // the re-add is started on another worker, and given time to land
+        // before the remove does, as it would without the gate.
+        let ctx = std::sync::Arc::new(ctx);
+        let readd = join("again");
+        let started: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<_>>>> =
+            std::sync::Arc::default();
+        let (hook_ctx, hook_started, gate_held) = (
+            ctx.clone(),
+            started.clone(),
+            std::rc::Rc::new(std::cell::Cell::new(false)),
+        );
+        let seen_held = gate_held.clone();
+        let channel = chan.clone();
+        super::BEFORE_LANDING.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                seen_held.set(!hook_ctx.store.gate_free_for_content(&channel));
+                let (m, c, sig) = readd;
+                let ctx = hook_ctx.clone();
+                let task = tokio::spawn(async move {
+                    do_ingest(
+                        &ctx,
+                        m,
+                        c,
+                        sig,
+                        IngestSource::LocalClient {
+                            conn_id: 2,
+                            tiers: true,
+                        },
+                    )
+                    .await
+                });
+                *hook_started.lock().unwrap() = Some(task);
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }));
+        });
+        let (m, c, sig) = build_bundle_parts_with_meta(
+            &owner,
+            BlockKind::MemberRemove,
+            &[("channel", "#hello"), ("member_did", &member_did)],
+        );
+        do_ingest(&ctx, m, c, sig, local())
+            .await
+            .expect("the owner's remove lands");
+        assert!(gate_held.get(), "the remove holds the gate at its landing");
+        let task = started.lock().unwrap().take().expect("the re-add started");
+        let again = task
+            .await
+            .unwrap()
+            .expect("the re-add lands after the remove");
+
+        // The re-add is the membership now: the remove did not take it.
+        let held = ctx
+            .store
+            .get_membership_by_id(&chan, &member_did)
+            .unwrap()
+            .expect("the re-added member stays");
+        assert_eq!(held.source_block_cid, again);
+    }
+
     /// JEP-0005 rule 7b: an encrypted channel takes no key link until the
     /// delivery service can swap a member's leaf; refused, not half-applied.
     #[tokio::test]
