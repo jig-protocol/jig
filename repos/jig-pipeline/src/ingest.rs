@@ -193,6 +193,10 @@ pub struct IngestContext {
     /// `render_hash` is exactly the carve-out this replaced: it would look like
     /// success while the block never executed.
     pub executor: Option<Arc<crate::executor::BlockExecutor>>,
+    /// `[server] require_remove_ends`: refuse a `member-remove` without
+    /// `ends` (JEP-0002 rule 11) instead of taking it from an author that
+    /// predates it.
+    pub require_remove_ends: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -420,6 +424,40 @@ pub enum IngestError {
     /// needs, or whose signed messages do not check out.
     #[error("`{kind}` refused: {detail}")]
     BadContractBlock { kind: String, detail: String },
+    /// A block's `seen` (JEP-0002 rule 10) that is not a record of the
+    /// block's channel: malformed, for another channel, or on a
+    /// `channel-create`, which has none.
+    #[error("the block's `seen` is refused: {detail}")]
+    BadSeen { detail: String },
+    /// A `member-remove` that names a membership other than the target's
+    /// current one, or that predates it (JEP-0002 rule 11).
+    #[error("the remove of {member} from {slug} does not end their current membership: {detail}")]
+    RemoveEndsStale {
+        slug: String,
+        member: String,
+        detail: String,
+    },
+    /// A `member-remove` without `ends`, on a server that requires it.
+    #[error(
+        "the remove of {member} from {slug} names no membership it ends (`ends`), which this \
+         server requires"
+    )]
+    RemoveEndsRequired { slug: String, member: String },
+    /// A `member-remove` without `ends`, timestamped more than the skew
+    /// bound before the membership it would end began (JEP-0002 rule 11).
+    /// `wait_ms` is how far the author's clock is short.
+    #[error(
+        "this remove of {member} from {slug} is timestamped before the membership it would end \
+         ({written_ms} ms, the membership began at {began_ms} ms): check the device clock and \
+         write the remove again, or upgrade so the client sends `ends`"
+    )]
+    RemovePredatesMembership {
+        slug: String,
+        member: String,
+        written_ms: u64,
+        began_ms: u64,
+        wait_ms: u64,
+    },
     /// A `channel-create` whose slug is outside the slug grammar, or in a
     /// reserved namespace its author may not create in
     /// ([`jig_core::slug::check_create`]).
@@ -665,6 +703,24 @@ pub async fn ingest(
             slug: named.to_string(),
         });
     }
+    // A block's `seen` must at least be a record of the block's channel
+    // (JEP-0002 rule 10). Parsed only: whether its sequencer signed it is
+    // for readers to check, against the sequencer at its `seq`, and a
+    // conflict with this server's own chain is evidence, never refused.
+    if let Some(seen) = crate::ingest_record::read_seen(&manifest) {
+        let detail = match seen {
+            _ if kind == BlockKind::ChannelCreate => {
+                Some("a channel-create carries no seen".to_string())
+            }
+            Err(e) => Some(e.to_string()),
+            Ok(seen) => channel_id
+                .filter(|id| *id != seen.channel_id)
+                .map(|id| format!("it is a record of {}, not of {id}", seen.channel_id)),
+        };
+        if let Some(detail) = detail {
+            return Err(IngestError::BadSeen { detail });
+        }
+    }
     // A relayed block goes only into the channel its share covers, and only
     // as a kind its grant carries (JEP-0005 rules 7a, 15). A channel-create
     // resolves to no live channel, so it is outside every share.
@@ -890,7 +946,93 @@ pub async fn ingest(
             WriteRefusal::BadContractBlock { detail } => {
                 IngestError::BadContractBlock { kind, detail }
             }
+            WriteRefusal::RemoveEndsStale {
+                slug,
+                member,
+                detail,
+            } => IngestError::RemoveEndsStale {
+                slug,
+                member,
+                detail,
+            },
+            WriteRefusal::RemoveEndsRequired { slug, member } => {
+                IngestError::RemoveEndsRequired { slug, member }
+            }
+            WriteRefusal::RemovePredatesMembership {
+                slug,
+                member,
+                written_ms,
+                began_ms,
+                wait_ms,
+            } => IngestError::RemovePredatesMembership {
+                slug,
+                member,
+                written_ms,
+                began_ms,
+                wait_ms,
+            },
         });
+    }
+
+    // A remove ends one membership, the one its `ends` names (JEP-0002 rule
+    // 11): a remove written for another, earlier here or on another server
+    // under the same slug, is refused.
+    if kind == BlockKind::MemberRemove
+        && let Some(chan) = resolved_channel.as_ref()
+        && let Some(target) = manifest.metadata.get("member_did").and_then(|v| v.as_str())
+    {
+        let target = crate::effect::canonical_did_string(target);
+        let current = ctx.store.get_membership_by_id(&chan.id, &target)?;
+        let since_wall_ms = match &current {
+            Some(m) => ctx
+                .store
+                .get_ingest_record(&m.source_block_cid)?
+                .map(|r| r.ingest_wall_ms),
+            None => None,
+        };
+        if let Err(refusal) = crate::authorize_write::check_remove_ends(
+            &manifest,
+            &chan.slug,
+            &target,
+            current
+                .as_ref()
+                .map(|m| crate::authorize_write::CurrentMembership {
+                    since: &m.source_block_cid,
+                    since_wall_ms,
+                }),
+            ctx.require_remove_ends,
+            ctx.hlc_clock.max_future_skew_ms(),
+        ) {
+            tracing::info!(kind = kind_str, refusal = ?refusal, "write refused");
+            return Err(match refusal {
+                crate::authorize_write::WriteRefusal::RemoveEndsRequired { slug, member } => {
+                    IngestError::RemoveEndsRequired { slug, member }
+                }
+                crate::authorize_write::WriteRefusal::RemovePredatesMembership {
+                    slug,
+                    member,
+                    written_ms,
+                    began_ms,
+                    wait_ms,
+                } => IngestError::RemovePredatesMembership {
+                    slug,
+                    member,
+                    written_ms,
+                    began_ms,
+                    wait_ms,
+                },
+                crate::authorize_write::WriteRefusal::RemoveEndsStale {
+                    slug,
+                    member,
+                    detail,
+                } => IngestError::RemoveEndsStale {
+                    slug,
+                    member,
+                    detail,
+                },
+                other => unreachable!("check_remove_ends refuses only on `ends`: {other:?}"),
+            });
+        }
     }
 
     // Whether that decision rested on a role rather than on the channel's
@@ -2810,6 +2952,7 @@ mod tests {
             // Shared, so the ~16ms module compile is paid once for the whole
             // test binary rather than per test.
             executor: Some(crate::executor::BlockExecutor::shared()),
+            require_remove_ends: false,
         }
     }
 
@@ -3523,8 +3666,17 @@ mod tests {
         meta: serde_json::Value,
     ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         // A fresh HLC per block, so two blocks with the same payload (a
-        // replayed commit) are different blocks rather than one duplicate.
-        signed_parts_at(key, kind, suite, meta, rand::random::<u32>() as u64)
+        // replayed commit) are different blocks rather than one duplicate:
+        // the author's clock now, as a client stamps it, plus a random
+        // offset well inside the future-skew bound.
+        let now = chrono::Utc::now().timestamp_millis() as u64;
+        signed_parts_at(
+            key,
+            kind,
+            suite,
+            meta,
+            now + u64::from(rand::random::<u16>()),
+        )
     }
 
     /// [`signed_parts`] with the author's clock at `wall_ms`.
@@ -4552,6 +4704,171 @@ mod tests {
             matches!(err, IngestError::ChannelExists { .. }),
             "got {err:?}"
         );
+    }
+
+    /// JEP-0002 rule 10: a block's `seen` must be a record of its channel.
+    /// It is parsed, not verified: whatever key signed it, it lands.
+    #[tokio::test]
+    async fn a_seen_is_parsed_and_must_name_the_blocks_channel() {
+        let ctx = test_ctx_allowing(&["text-render", "channel-create"]);
+        let author = random_signing_key();
+        let channel_id = seed_channel_owned_by(&ctx, "#hello", &did_of(&author));
+        let anyone = random_signing_key();
+        let record_of = |channel: &str| {
+            let r = crate::ingest_record::RecordSigner {
+                channel_id: channel.to_string(),
+                key: &anyone,
+                ingest_wall_ms: 1,
+                ingest_logical: 0,
+            }
+            .sign(0, channel, crate::ingest_record::GENESIS_PREV)
+            .unwrap();
+            crate::ingest_record::seen_value(&r)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let post = |seen: String, body: &'static str| {
+            let (m, c, sig) = build_bundle_parts_with_meta(
+                &author,
+                BlockKind::TextRender,
+                &[
+                    ("channel", "#hello"),
+                    ("body", body),
+                    (crate::ingest_record::SEEN_KEY, &seen),
+                ],
+            );
+            do_ingest(
+                &ctx,
+                m,
+                c,
+                sig,
+                IngestSource::LocalClient {
+                    conn_id: 1,
+                    tiers: true,
+                },
+            )
+        };
+        post(record_of(&channel_id), "fine").await.unwrap();
+        for (seen, body) in [
+            (
+                record_of(&crate::ingest_record::label_cid("elsewhere")),
+                "other channel",
+            ),
+            ("not a record".to_string(), "malformed"),
+        ] {
+            let refused = post(seen, body).await;
+            assert!(
+                matches!(refused, Err(IngestError::BadSeen { .. })),
+                "{body}: {refused:?}"
+            );
+        }
+        let (m, c, sig) = build_bundle_parts_with_meta(
+            &author,
+            BlockKind::ChannelCreate,
+            &[
+                ("slug", "#fresh"),
+                ("visibility", "open"),
+                (crate::ingest_record::SEEN_KEY, &record_of(&channel_id)),
+            ],
+        );
+        let create = do_ingest(
+            &ctx,
+            m,
+            c,
+            sig,
+            IngestSource::LocalClient {
+                conn_id: 1,
+                tiers: true,
+            },
+        )
+        .await;
+        assert!(
+            matches!(create, Err(IngestError::BadSeen { .. })),
+            "{create:?}"
+        );
+    }
+
+    /// JEP-0002 rule 11: a remove names the membership it ends. One written
+    /// for an earlier membership is refused once the member is back; one for
+    /// the current membership lands. Without `ends` it lands as a block from
+    /// an author that predates it, unless the server requires `ends`.
+    #[tokio::test]
+    async fn a_remove_ends_only_the_membership_it_names() {
+        let mut ctx = test_ctx_allowing(&["member-add", "member-remove"]);
+        let owner = random_signing_key();
+        let member = random_signing_key();
+        let member_did = did_of(&member);
+        seed_channel_owned_by(&ctx, "#hello", &did_of(&owner));
+        let local = || IngestSource::LocalClient {
+            conn_id: 1,
+            tiers: true,
+        };
+        let join = |nonce: &'static str| {
+            build_bundle_parts_with_meta(
+                &member,
+                BlockKind::MemberAdd,
+                &[
+                    ("channel", "#hello"),
+                    ("member_did", &member_did),
+                    ("nonce", nonce),
+                ],
+            )
+        };
+        let leave = |ends: Option<&str>| {
+            let mut meta = vec![("channel", "#hello"), ("member_did", member_did.as_str())];
+            if let Some(ends) = ends {
+                meta.push((crate::authorize_write::ENDS_KEY, ends));
+            }
+            build_bundle_parts_with_meta(&member, BlockKind::MemberRemove, &meta)
+        };
+
+        let (m, c, sig) = join("first");
+        let first = do_ingest(&ctx, m, c, sig, local()).await.unwrap();
+        let (m, c, sig) = leave(Some(&first));
+        do_ingest(&ctx, m, c, sig, local()).await.unwrap();
+        assert!(!ctx.store.is_member("#hello", &member_did).unwrap());
+
+        let (m, c, sig) = join("second");
+        let second = do_ingest(&ctx, m, c, sig, local()).await.unwrap();
+        // A leave written for the first membership, never sent until now.
+        let (m, c, sig) = build_bundle_parts_with_meta(
+            &member,
+            BlockKind::MemberRemove,
+            &[
+                ("channel", "#hello"),
+                ("member_did", &member_did),
+                (crate::authorize_write::ENDS_KEY, &first),
+                ("nonce", "late"),
+            ],
+        );
+        let stale = do_ingest(&ctx, m, c, sig, local()).await;
+        assert!(
+            matches!(stale, Err(IngestError::RemoveEndsStale { .. })),
+            "{stale:?}"
+        );
+        assert!(ctx.store.is_member("#hello", &member_did).unwrap());
+
+        // Without `ends`, refused where the server requires it.
+        ctx.require_remove_ends = true;
+        let (m, c, sig) = leave(None);
+        let required = do_ingest(&ctx, m.clone(), c.clone(), sig.clone(), local()).await;
+        assert!(
+            matches!(required, Err(IngestError::RemoveEndsRequired { .. })),
+            "{required:?}"
+        );
+        ctx.require_remove_ends = false;
+        do_ingest(&ctx, m, c, sig, local()).await.unwrap();
+        assert!(!ctx.store.is_member("#hello", &member_did).unwrap());
+
+        // And naming the membership it ends.
+        let (m, c, sig) = join("third");
+        let third = do_ingest(&ctx, m, c, sig, local()).await.unwrap();
+        assert_ne!(third, second);
+        let (m, c, sig) = leave(Some(&third));
+        do_ingest(&ctx, m, c, sig, local()).await.unwrap();
+        assert!(!ctx.store.is_member("#hello", &member_did).unwrap());
     }
 
     /// Replaying an accepted member-add must not re-enrol a member who has
