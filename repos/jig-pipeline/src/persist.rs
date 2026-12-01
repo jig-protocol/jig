@@ -1773,6 +1773,35 @@ impl SqliteStore {
         Ok(record)
     }
 
+    /// [`Self::insert_block_sequenced`], making `effect`'s write in the same
+    /// transaction: the block, its record and the write it makes land
+    /// together or not at all. A move away that landed first, or any error
+    /// storing the block, leaves no change behind. An error from `effect`
+    /// itself is returned as the inner `Err`, with nothing written.
+    pub fn insert_block_sequenced_with(
+        &self,
+        b: &StoredBlock,
+        signer: &RecordSigner<'_>,
+        effect: impl FnOnce(&Connection) -> anyhow::Result<()>,
+    ) -> Result<std::result::Result<IngestRecord, anyhow::Error>> {
+        if b.channel_id.is_none() {
+            return Err(PersistError::Corrupt(
+                "a sequenced block names no channel".into(),
+            ));
+        }
+        let mut conn = self.conn.lock().expect("poisoned");
+        let tx = conn.transaction()?;
+        refuse_if_moved_away_on(&tx, signer)?;
+        // Dropping `tx` on any return below rolls the write back.
+        if let Err(e) = effect(&tx) {
+            return Ok(Err(e));
+        }
+        insert_block_on(&tx, b)?;
+        let record = sequence_on(&tx, &b.cid, signer)?;
+        tx.commit()?;
+        Ok(Ok(record))
+    }
+
     /// Land the `sequencer-set` `b` by which this server takes a channel
     /// over (JEP-0005 rule 11a), in one transaction: the block, its record,
     /// the move and the channel's row, which names this server from then on.

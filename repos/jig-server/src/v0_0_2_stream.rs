@@ -373,6 +373,24 @@ pub(crate) struct MovePulls {
     pub reported: Vec<(String, String)>,
 }
 
+/// How long to wait before each try again to take a move away that failed
+/// on a store error ([`Stream::record_moved_away`]).
+const MOVED_AWAY_RETRIES: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+];
+
+/// A move away from this server, as a peer sent it, kept to try again.
+struct MovedAway {
+    channel_id: String,
+    manifest: Vec<u8>,
+    code: Vec<u8>,
+    sig: Vec<u8>,
+    record: Vec<u8>,
+    sequencer: String,
+}
+
 /// A frame waiting to be landed, with the peer it came from.
 type Queued = (Did, Records);
 
@@ -873,6 +891,43 @@ impl Stream {
         pulls
     }
 
+    /// Take the owner's move of a channel this server sequences away from it
+    /// (JEP-0005 rule 11a). `false` only for a store error, worth trying
+    /// again; a move refused for what it is, or taken, is `true`.
+    fn record_moved_away(&self, moved: &MovedAway, me: &str) -> bool {
+        let bundle = BlockBundle {
+            manifest_bytes: &moved.manifest,
+            code_bytes: &moved.code,
+            resources: vec![],
+        };
+        match jig_pipeline::follow::record_moved_away(
+            &self.ctx.store,
+            bundle,
+            &moved.sig,
+            &moved.record,
+            &moved.sequencer,
+            me,
+        ) {
+            Ok(past) => tracing::warn!(
+                channel_id = moved.channel_id,
+                to = moved.sequencer,
+                records_past_the_move = past,
+                "the owner moved this channel to another sequencer; this server \
+                 sequences it no more, and the records it signed past the move are \
+                 not the channel's"
+            ),
+            Err(e) => {
+                tracing::warn!(
+                    peer = moved.sequencer,
+                    channel_id = moved.channel_id,
+                    "channel-records for a channel this server sequences: {e}"
+                );
+                return !matches!(e, FollowError::Persist(_));
+            }
+        }
+        true
+    }
+
     /// Ask `peer` for `channel_id`'s records past this server's head.
     fn pull_from_head(&self, peer: &str, channel_id: &str) {
         // Stopped for an upgrade (JEP-0005 rule 14c): asked for nothing, on
@@ -932,27 +987,26 @@ impl Stream {
                 resources: vec![],
             };
             if sequenced_here {
-                match jig_pipeline::follow::record_moved_away(
-                    &self.ctx.store,
-                    bundle,
-                    &entry.sig,
-                    &entry.record,
-                    &sequencer,
-                    &me,
-                ) {
-                    Ok(past) => tracing::warn!(
-                        channel_id = records.channel_id,
-                        to = sequencer,
-                        records_past_the_move = past,
-                        "the owner moved this channel to another sequencer; this server \
-                         sequences it no more, and the records it signed past the move are \
-                         not the channel's"
-                    ),
-                    Err(e) => tracing::warn!(
-                        peer = sequencer,
-                        channel_id = records.channel_id,
-                        "channel-records for a channel this server sequences: {e}"
-                    ),
+                let moved = MovedAway {
+                    channel_id: records.channel_id.clone(),
+                    manifest: manifest_bytes.clone(),
+                    code: code_bytes.clone(),
+                    sig: entry.sig.clone(),
+                    record: entry.record.clone(),
+                    sequencer: sequencer.clone(),
+                };
+                if !self.record_moved_away(&moved, &me) {
+                    // A store error: tried again here, so the move is taken
+                    // without waiting for the peer to send it again.
+                    let stream = self.clone();
+                    tokio::spawn(async move {
+                        for wait in MOVED_AWAY_RETRIES {
+                            tokio::time::sleep(wait).await;
+                            if stream.record_moved_away(&moved, &me) {
+                                return;
+                            }
+                        }
+                    });
                 }
                 return;
             }

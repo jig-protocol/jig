@@ -688,6 +688,26 @@ impl Session {
         })
     }
 
+    /// [`Self::discard_join`], only if the join pending for `server`/`slug`
+    /// is still `cid`: read and dropped under one lock, so a join another
+    /// process sharing this device's state saw land in the meantime (it read
+    /// the echo and settled it) keeps its group. Whether it discarded.
+    pub fn discard_join_if(&self, server: &str, slug: &str, cid: &str) -> Result<bool> {
+        let key = group_key(server, slug);
+        self.with_member(|m, g| {
+            if g.joining.get(&key).map(String::as_str) != Some(cid) {
+                return Ok(false);
+            }
+            if let Some(gid) = group_of(g, &key) {
+                g.refused(&gid);
+                m.forget(&gid)?;
+            }
+            g.drop_group(&key);
+            g.joining.remove(&key);
+            Ok(true)
+        })
+    }
+
     /// The join by external commit prepared for `server`/`slug` was sent as
     /// the block `cid`; until [`Self::join_landed`] or [`Self::discard_join`],
     /// whether it landed is unknown.
@@ -2762,6 +2782,41 @@ mod tests {
         bob.join_landed(SERVER, "#open").unwrap();
         assert_eq!(bob.join_unconfirmed(SERVER, "#open").unwrap(), None);
         assert!(bob.has_group(SERVER, "#open").unwrap());
+    }
+
+    /// Another process sharing this device's state that settles a sent join
+    /// (it read the echo) keeps the group: a reconcile here discards only the
+    /// join it read as pending, if it still is.
+    #[test]
+    fn a_join_settled_elsewhere_is_not_discarded() {
+        let root = tempfile::tempdir().unwrap();
+        let alice = session(root.path());
+        // Bob's state, open in two processes.
+        let keys = tempfile::tempdir().unwrap();
+        let id = Identity::generate_for_tests(keys.path());
+        let did = id.did_string();
+        let bob = Session::open(root.path(), id).unwrap();
+        let elsewhere =
+            Session::open(root.path(), Identity::load_for_tests(keys.path(), &did)).unwrap();
+        let created = alice.create_group(SERVER, "#open").unwrap();
+        bob.prepare_join(SERVER, "#open", &created.group_info)
+            .unwrap();
+        bob.join_sent(SERVER, "#open", "the join").unwrap();
+        elsewhere.join_landed(SERVER, "#open").unwrap();
+        assert!(!bob.discard_join_if(SERVER, "#open", "the join").unwrap());
+        assert!(bob.has_group(SERVER, "#open").unwrap());
+
+        // Still pending as read: dropped.
+        let other = alice.create_group(SERVER, "#other").unwrap();
+        bob.prepare_join(SERVER, "#other", &other.group_info)
+            .unwrap();
+        bob.join_sent(SERVER, "#other", "another join").unwrap();
+        assert!(
+            bob.discard_join_if(SERVER, "#other", "another join")
+                .unwrap()
+        );
+        assert!(!bob.has_group(SERVER, "#other").unwrap());
+        assert_eq!(bob.join_unconfirmed(SERVER, "#other").unwrap(), None);
     }
 
     /// A join that landed with its answer lost is settled by any read that

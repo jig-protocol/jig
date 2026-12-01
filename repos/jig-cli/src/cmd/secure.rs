@@ -2859,8 +2859,13 @@ impl Secure {
                 .stopped_at(slug, stop)
                 .context("the join is kept until a sync past the stop shows whether it landed"));
         }
-        self.session.discard_join(&self.server, &key)?;
-        Ok(false)
+        // Dropped only if still pending as read: another process that read
+        // the echo meanwhile, and moved the head past it, settled it, and the
+        // group it kept is this device's.
+        if self.session.discard_join_if(&self.server, &key, &cid)? {
+            return Ok(false);
+        }
+        Ok(self.session.has_group(&self.server, &key)?)
     }
 
     async fn tidy_out(&self, slug: &str, did: &str) -> Result<()> {
