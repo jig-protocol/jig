@@ -62,6 +62,13 @@ pub struct Bundle {
     /// The server-signed items that show the contradiction on their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<Proof>,
+    /// Public key links (JEP-0012), base64 as served, from earlier DIDs of
+    /// the server to `server_did`. A proof whose records an earlier DID
+    /// signed is the server's only when these lead from that DID to
+    /// `server_did` ([`crate::pins::links_along`]). Empty when nothing was
+    /// signed under an earlier DID.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_links: Vec<String>,
 }
 
 /// Server-signed items that contradict each other, whoever presents them.
@@ -134,22 +141,12 @@ pub fn verify(bundle: &Bundle) -> Result<Checked, BundleError> {
     let proven = match &bundle.proof {
         None => None,
         Some(Proof::Chain(proof)) => {
-            if !same_did(&proof.sequencer, &bundle.server_did) {
-                return Err(BundleError::Proof(format!(
-                    "the records are {}'s, not {}'s",
-                    proof.sequencer, bundle.server_did
-                )));
-            }
+            signed_as_server(bundle, &proof.sequencer)?;
             let broke = proof.verify().map_err(BundleError::Proof)?;
             Some(format!("channel {}: {broke}", proof.channel_id))
         }
         Some(Proof::Reordered(proof)) => {
-            if !same_did(&proof.record.sequencer, &bundle.server_did) {
-                return Err(BundleError::Proof(format!(
-                    "the records are {}'s, not {}'s",
-                    proof.record.sequencer, bundle.server_did
-                )));
-            }
+            signed_as_server(bundle, &proof.record.sequencer)?;
             let shown = proof.verify().map_err(BundleError::Proof)?;
             Some(format!("channel {}: {shown}", proof.record.channel_id))
         }
@@ -244,6 +241,26 @@ pub fn verify(bundle: &Bundle) -> Result<Checked, BundleError> {
         }
     };
     Ok(Checked { proven })
+}
+
+/// Whether `signer`, the DID a proof's records verify as, is the bundle's
+/// server: `server_did` itself, or a DID the bundle's key links lead from to
+/// it, each link signed by both its keys. Across a key rotation, records
+/// signed before it still prove what they prove, against the server that
+/// linked their key to its own.
+fn signed_as_server(bundle: &Bundle, signer: &str) -> Result<(), BundleError> {
+    if same_did(signer, &bundle.server_did)
+        || crate::pins::dids_along(&bundle.key_links, &bundle.server_did)
+            .iter()
+            .any(|did| same_did(did, signer))
+    {
+        return Ok(());
+    }
+    Err(BundleError::Proof(format!(
+        "the records are {signer}'s, which is not {} and no key link in the bundle leads from \
+         it to {}",
+        bundle.server_did, bundle.server_did
+    )))
 }
 
 /// A [`Proof::Downgrade`] from a welcome this client pinned, advertising
@@ -571,6 +588,7 @@ mod tests {
             welcome: None,
             items: vec![],
             proof,
+            key_links: Vec::new(),
         }
     }
 
@@ -646,6 +664,70 @@ mod tests {
         // Another server's refusal.
         let other = jig_core::crypto::ed25519::generate_signing_key();
         assert_eq!(downgrade_proof(&w, &pinned, &refusal(&other), &did), None);
+    }
+
+    /// Records the server signed under a key it has since left prove what
+    /// they prove, when the bundle carries the links from that key to the
+    /// one it names. Without them, or with links that lead from another DID,
+    /// they prove nothing against it.
+    #[test]
+    fn a_chain_proof_under_an_earlier_key_holds_through_its_key_links() {
+        use crate::chain::ChainProof;
+        use jig_core::key_link::{Audience, SignedKeyLink};
+        use jig_pipeline::ingest_record::{GENESIS_PREV, RecordSigner, label_cid};
+        let key = jig_core::crypto::ed25519::generate_signing_key;
+        let (earlier, now, other) = (key(), key(), key());
+        let channel = label_cid("bafyCreate");
+        let sign = |seq: u64, block: &str, prev: [u8; 32]| {
+            RecordSigner {
+                channel_id: channel.clone(),
+                key: &earlier,
+                ingest_wall_ms: 1_000,
+                ingest_logical: 0,
+            }
+            .sign(seq, &label_cid(block), prev)
+            .unwrap()
+        };
+        let r0 = sign(0, "bafyCreate", GENESIS_PREV);
+        let (ours, theirs) = (sign(1, "b1", r0.hash()), sign(1, "bOther", r0.hash()));
+        let link = |a, b| {
+            STANDARD.encode(
+                SignedKeyLink::sign(a, b, Audience::Public, 1)
+                    .unwrap()
+                    .envelope(),
+            )
+        };
+        let proof = Proof::Chain(Box::new(ChainProof {
+            channel_id: channel.clone(),
+            sequencer: did_of(&earlier),
+            head: Some(ours),
+            record: theirs,
+        }));
+        let against = |key_links: Vec<String>| Bundle {
+            key_links,
+            ..bundle(&now, Some(proof.clone()))
+        };
+
+        // Linked from the key that signed the records to the one named.
+        let checked = verify(&against(vec![link(&earlier, &now)])).unwrap();
+        assert!(checked.proven.is_some(), "{checked:?}");
+        // Through a DID in between too.
+        let middle = key();
+        let two_hops = vec![link(&middle, &now), link(&earlier, &middle)];
+        assert!(verify(&against(two_hops)).unwrap().proven.is_some());
+
+        // No links, links into the named DID from another key, and a link
+        // from the signer that leads elsewhere: none ties the records to it.
+        for key_links in [
+            vec![],
+            vec![link(&other, &now)],
+            vec![link(&earlier, &other)],
+        ] {
+            assert!(
+                matches!(verify(&against(key_links)), Err(BundleError::Proof(_))),
+                "an unlinked signer proves nothing"
+            );
+        }
     }
 
     #[test]
