@@ -353,6 +353,24 @@ impl PeerQuotas {
     }
 }
 
+/// How long to wait before each try again to take a move away that failed
+/// on a store error ([`Stream::record_moved_away`]).
+const MOVED_AWAY_RETRIES: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+];
+
+/// A move away from this server, as a peer sent it, kept to try again.
+struct MovedAway {
+    channel_id: String,
+    manifest: Vec<u8>,
+    code: Vec<u8>,
+    sig: Vec<u8>,
+    record: Vec<u8>,
+    sequencer: String,
+}
+
 /// A frame waiting to be landed, with the peer it came from.
 type Queued = (Did, Records);
 
@@ -414,27 +432,32 @@ impl Stream {
         &self.ctx.store
     }
 
-    /// Send `body` to `peer`, if it is a configured peer and connected. A
-    /// frame not sent is not lost: the follower's next pull asks for what it
-    /// lacks. Every frame this server starts on a stream goes through here,
-    /// pushes and pulls alike, so a server that is not configured, one
-    /// delisted while its share is accepted included, is sent nothing
-    /// (DJ 2026-11-26); its share stays as it is, for the operator.
-    fn send(&self, peer: &str, kind: &str, body: Vec<u8>) {
+    /// Send `body` to `peer`, if it is a configured peer and connected; whether
+    /// it was queued. A frame not sent is not lost: the follower's next pull
+    /// asks for what it lacks. Every frame this server starts on a stream goes
+    /// through here, pushes and pulls alike, so a server that is not
+    /// configured, one delisted while its share is accepted included, is sent
+    /// nothing (DJ 2026-11-26); its share stays as it is, for the operator.
+    fn send(&self, peer: &str, kind: &str, body: Vec<u8>) -> bool {
         if crate::v0_0_2_federation::configured_peer(&self.federation, peer).is_none() {
             tracing::debug!(peer, kind, "not a configured peer; nothing sent");
-            return;
+            return false;
         }
         let Ok(did) = Did::from_did_jig_string(peer) else {
-            return;
+            return false;
         };
         match self.peers.sender_for(&did) {
-            Some(sender) => {
-                if let Err(e) = sender.send(kind, body) {
+            Some(sender) => match sender.send(kind, body) {
+                Ok(()) => true,
+                Err(e) => {
                     tracing::info!(peer, kind, "stream frame not sent: {e}");
+                    false
                 }
+            },
+            None => {
+                tracing::debug!(peer, kind, "no live connection to the peer");
+                false
             }
-            None => tracing::debug!(peer, kind, "no live connection to the peer"),
         }
     }
 
@@ -492,6 +515,31 @@ impl Stream {
             .collect())
     }
 
+    /// Send `block`, which this server sequenced, to `peers` whatever their
+    /// shares: the `sequencer-set` by which this server took a channel over
+    /// (JEP-0005 rule 11a), to the servers that carried it and to the one it
+    /// moved from, none of which holds a share with this server yet.
+    ///
+    /// Returns the peers it could not queue the block to, for lack of a live
+    /// connection or room on it, for the caller to log: they get it on their
+    /// next connection.
+    pub fn push_to(&self, block: &StoredBlock, peers: &[String]) -> anyhow::Result<Vec<String>> {
+        let Some((channel_id, _, entry)) = self.entry(block)? else {
+            return Ok(Vec::new());
+        };
+        let body = Records {
+            channel_id,
+            entries: vec![entry],
+            more: false,
+        }
+        .encode();
+        Ok(peers
+            .iter()
+            .filter(|peer| !self.send(peer, RECORDS_FRAME, body.clone()))
+            .cloned()
+            .collect())
+    }
+
     /// Send a block this server just sequenced to every server following its
     /// channel.
     pub fn on_block(&self, block: &StoredBlock) -> anyhow::Result<()> {
@@ -538,10 +586,43 @@ impl Stream {
     }
 
     fn answer(&self, peer: &str, ask: &RecordsFrom, out: &PeerSender) -> anyhow::Result<()> {
-        let shared = !self
+        let accepted = !self
             .store()
             .contract_offers_for(&ask.channel_id, peer, Side::Owner, OfferState::Accepted)?
             .is_empty();
+        // A server this one re-offered a channel it took over (JEP-0005 rule
+        // 11a) may be behind the head the move cites: it catches up from
+        // here before it can judge the re-offer. Only a configured peer that
+        // held a live share of the channel at the move, and so carried it
+        // already: never a server that did not have the channel.
+        let me = self.ctx.server_did.to_did_jig_string();
+        let reoffered = || -> anyhow::Result<bool> {
+            let Some(moved) = self
+                .store()
+                .channel_moves(&ask.channel_id)?
+                .last()
+                .cloned()
+                .filter(|m| jig_pipeline::handshake::same_did(&m.sequencer, &me))
+            else {
+                return Ok(false);
+            };
+            if crate::v0_0_2_federation::configured_peer(&self.federation, peer).is_none() {
+                return Ok(false);
+            }
+            let carried = crate::v0_0_2_contract::live_followers_before(
+                self.store(),
+                &ask.channel_id,
+                moved.seq,
+            )?
+            .iter()
+            .any(|(f, _)| jig_pipeline::handshake::same_did(f, peer));
+            Ok(carried
+                && !self
+                    .store()
+                    .contract_offers_for(&ask.channel_id, peer, Side::Owner, OfferState::Offered)?
+                    .is_empty())
+        };
+        let shared = accepted || reoffered()?;
         if !shared {
             tracing::debug!(
                 peer,
@@ -719,6 +800,16 @@ impl Stream {
                 return;
             }
         };
+        // A move kept until this server holds the head it cites: catch up
+        // from its new sequencer (JEP-0005 rule 11a).
+        match self.store().pending_moves() {
+            Ok(pending) => {
+                for (channel_id, moved) in pending {
+                    self.pull_from_head(&moved.sequencer, &channel_id);
+                }
+            }
+            Err(e) => tracing::warn!("listing kept moves: {e}"),
+        }
         for share in shares {
             let stopped = self
                 .store()
@@ -735,6 +826,43 @@ impl Stream {
             }
             self.pull_from_head(&share.peer_did, &share.channel_id);
         }
+    }
+
+    /// Take the owner's move of a channel this server sequences away from it
+    /// (JEP-0005 rule 11a). `false` only for a store error, worth trying
+    /// again; a move refused for what it is, or taken, is `true`.
+    fn record_moved_away(&self, moved: &MovedAway, me: &str) -> bool {
+        let bundle = BlockBundle {
+            manifest_bytes: &moved.manifest,
+            code_bytes: &moved.code,
+            resources: vec![],
+        };
+        match jig_pipeline::follow::record_moved_away(
+            &self.ctx.store,
+            bundle,
+            &moved.sig,
+            &moved.record,
+            &moved.sequencer,
+            me,
+        ) {
+            Ok(past) => tracing::warn!(
+                channel_id = moved.channel_id,
+                to = moved.sequencer,
+                records_past_the_move = past,
+                "the owner moved this channel to another sequencer; this server \
+                 sequences it no more, and the records it signed past the move are \
+                 not the channel's"
+            ),
+            Err(e) => {
+                tracing::warn!(
+                    peer = moved.sequencer,
+                    channel_id = moved.channel_id,
+                    "channel-records for a channel this server sequences: {e}"
+                );
+                return !matches!(e, FollowError::Persist(_));
+            }
+        }
+        true
     }
 
     /// Ask `peer` for `channel_id`'s records past this server's head.
@@ -756,6 +884,25 @@ impl Stream {
     /// evidence is kept by the pipeline).
     pub(crate) async fn land(&self, peer: &Did, records: Records) {
         let sequencer = peer.to_did_jig_string();
+        // Only a peer the operator configured is a source of any channel's
+        // records; the owner's signature on a move does not make another one
+        // (JEP-0005 rule 11a).
+        if crate::v0_0_2_federation::configured_peer(&self.federation, &sequencer).is_none() {
+            tracing::info!(
+                peer = sequencer,
+                "channel-records from a peer that is not configured"
+            );
+            return;
+        }
+        // A channel this server sequences takes nothing from a peer but the
+        // owner's move away from it.
+        let me = self.ctx.server_did.to_did_jig_string();
+        let sequenced_here = self
+            .store()
+            .get_channel_by_id(&records.channel_id)
+            .ok()
+            .flatten()
+            .is_some_and(|c| jig_pipeline::handshake::same_did(&c.sequencer_did, &me));
         let mut last = None;
         for entry in records.entries {
             let Ok((manifest_bytes, code_bytes)) =
@@ -776,6 +923,30 @@ impl Stream {
                 code_bytes: &code_bytes,
                 resources: vec![],
             };
+            if sequenced_here {
+                let moved = MovedAway {
+                    channel_id: records.channel_id.clone(),
+                    manifest: manifest_bytes.clone(),
+                    code: code_bytes.clone(),
+                    sig: entry.sig.clone(),
+                    record: entry.record.clone(),
+                    sequencer: sequencer.clone(),
+                };
+                if !self.record_moved_away(&moved, &me) {
+                    // A store error: tried again here, so the move is taken
+                    // without waiting for the peer to send it again.
+                    let stream = self.clone();
+                    tokio::spawn(async move {
+                        for wait in MOVED_AWAY_RETRIES {
+                            tokio::time::sleep(wait).await;
+                            if stream.record_moved_away(&moved, &me) {
+                                return;
+                            }
+                        }
+                    });
+                }
+                return;
+            }
             match ingest_sequenced(&self.ctx, bundle, entry.sig, &entry.record, &sequencer).await {
                 Ok(Followed::Landed { seq, .. } | Followed::Duplicate { seq, .. }) => {
                     last = Some(seq);
