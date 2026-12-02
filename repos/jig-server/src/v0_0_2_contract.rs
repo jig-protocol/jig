@@ -6508,6 +6508,46 @@ mod tests {
         assert_eq!(refused.code, "NOT_ADMITTED", "{refused:?}");
     }
 
+    /// A share ended while a relayed block waits for its channel's gate
+    /// ends it for that block too: the share is read again under the gate.
+    #[tokio::test]
+    async fn a_share_ended_while_a_relayed_block_waits_is_not_used() {
+        let p = pair(OfferPolicy::Accept).await;
+        let channel = p.carried("write").await;
+        let relay = p.owner_relay();
+        let follower = &p.follower.server_did;
+        let store = &p.owner.ingest_ctx.store;
+        let share = store
+            .contract_offers_for(
+                &channel,
+                &follower.to_did_jig_string(),
+                Side::Owner,
+                OfferState::Accepted,
+            )
+            .unwrap()
+            .pop()
+            .expect("the follower's share");
+        let author = SigningKey::from_bytes(&rand::random());
+        let parts = signed(&author, BlockKind::TextRender, text_in(&channel, "late"));
+        let gate = store.gate_channel(&channel, true).await;
+        let (answer, ()) =
+            tokio::join!(relay.accept(follower, submit_of(&channel, &parts)), async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                assert!(
+                    store
+                        .move_contract_offer(
+                            &share.offer_id,
+                            OfferState::Accepted,
+                            OfferState::Ending,
+                            None
+                        )
+                        .unwrap()
+                );
+                drop(gate);
+            });
+        assert_eq!(answer.code, "RELAY_OUTSIDE_SHARE", "{answer:?}");
+    }
+
     #[tokio::test]
     async fn a_follower_relaying_too_fast_is_told_to_wait() {
         let p = pair_tuned(OfferPolicy::Accept, None, |c| {
