@@ -799,12 +799,31 @@ pub async fn ingest(
                 via: via.to_did_jig_string(),
             });
         }
-        if !jig_core::contract::grant_allows(*grant, kind) {
-            return Err(IngestError::GrantRefused {
+        // The share as it stands under the gate, not as it stood when the
+        // relay took the block: an unshare while the block waited for the
+        // gate ends it, and a narrower share narrows it.
+        let held = ctx
+            .store
+            .contract_offers_for(
+                shared,
+                &via.to_did_jig_string(),
+                crate::contracts::Side::Owner,
+                crate::contracts::OfferState::Accepted,
+            )?
+            .pop()
+            .ok_or_else(|| IngestError::RelayedOutsideShare {
                 kind: kind_str.to_string(),
-                grant: grant.as_str(),
+                channel_id: shared.clone(),
                 via: via.to_did_jig_string(),
-            });
+            })?;
+        for grant in [*grant, held.grant] {
+            if !jig_core::contract::grant_allows(grant, kind) {
+                return Err(IngestError::GrantRefused {
+                    kind: kind_str.to_string(),
+                    grant: grant.as_str(),
+                    via: via.to_did_jig_string(),
+                });
+            }
         }
     }
     // JEP-0014 rule 5: a client that predates tiers cannot show the `public`
@@ -6665,6 +6684,36 @@ mod tests {
     /// and those are `mls`, which take no key link yet; a restricted
     /// plaintext channel is frozen. So this shows the order on an open
     /// channel, where the post is still accepted. The refusal follows with
+
+    fn cid_of(parts: &(Vec<u8>, Vec<u8>, Vec<u8>)) -> String {
+        jig_core::BlockBundle {
+            manifest_bytes: &parts.0,
+            code_bytes: &parts.1,
+            resources: vec![],
+        }
+        .block_cid()
+        .unwrap()
+        .to_string()
+    }
+
+    /// Whether the block `cid` came to its channel's gate and, a while
+    /// later, has still not passed it. Called from a landing hook.
+    fn waits_at_gate(cid: &str) -> bool {
+        let arrived = || super::AT_THE_GATE.lock().unwrap().iter().any(|c| c == cid);
+        for _ in 0..500 {
+            if arrived() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        arrived()
+            && !super::PAST_THE_GATE
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == cid)
+    }
     /// the MLS leaf swap.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_old_keys_post_racing_its_key_link_is_judged_after_it() {
@@ -6837,9 +6886,12 @@ mod tests {
             jig_core::EncryptionSuite::Unencrypted,
             key_link(&member, &second_key, &chan, None),
         );
+        let second_cid = cid_of(&second);
         let started: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<_>>>> =
             std::sync::Arc::default();
         let (hook_ctx, hook_started) = (ctx.clone(), started.clone());
+        let waited = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen_wait = waited.clone();
         let mut second = Some(second);
         super::BEFORE_LANDING.with(|h| {
             *h.borrow_mut() = Some(Box::new(move || {
@@ -6861,7 +6913,7 @@ mod tests {
                     .await
                 });
                 *hook_started.lock().unwrap() = Some(task);
-                std::thread::sleep(std::time::Duration::from_millis(300));
+                seen_wait.set(waits_at_gate(&second_cid));
             }));
         });
         plain(
@@ -6872,6 +6924,10 @@ mod tests {
         )
         .await
         .expect("the first link lands");
+        assert!(
+            waited.get(),
+            "the second link comes to the gate and waits there while the first lands"
+        );
         let task = started
             .lock()
             .unwrap()
@@ -6932,6 +6988,9 @@ mod tests {
         // before the remove does, as it would without the gate.
         let ctx = std::sync::Arc::new(ctx);
         let readd = join("again");
+        let readd_cid = cid_of(&readd);
+        let waited = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen_wait = waited.clone();
         let started: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<_>>>> =
             std::sync::Arc::default();
         let (hook_ctx, hook_started, gate_held) = (
@@ -6960,7 +7019,7 @@ mod tests {
                     .await
                 });
                 *hook_started.lock().unwrap() = Some(task);
-                std::thread::sleep(std::time::Duration::from_millis(300));
+                seen_wait.set(waits_at_gate(&readd_cid));
             }));
         });
         let (m, c, sig) = build_bundle_parts_with_meta(
@@ -6972,6 +7031,10 @@ mod tests {
             .await
             .expect("the owner's remove lands");
         assert!(gate_held.get(), "the remove holds the gate at its landing");
+        assert!(
+            waited.get(),
+            "the re-add comes to the gate and waits there while the remove lands"
+        );
         let task = started.lock().unwrap().take().expect("the re-add started");
         let again = task
             .await
