@@ -6674,17 +6674,6 @@ mod tests {
         assert!(ctx.store.get_channel_by_id(&chan).unwrap().is_none());
     }
 
-    /// JEP-0005 rule 7b, for content: a post takes its channel's gate shared,
-    /// so while a key link holds it exclusive, a post signed by the old key
-    /// waits, unjudged, and is judged and ordered after the link. Wherever a
-    /// poster's membership is checked, it is then checked against the moved
-    /// membership.
-    ///
-    /// Today only a channel that is not open checks a poster's membership,
-    /// and those are `mls`, which take no key link yet; a restricted
-    /// plaintext channel is frozen. So this shows the order on an open
-    /// channel, where the post is still accepted. The refusal follows with
-
     fn cid_of(parts: &(Vec<u8>, Vec<u8>, Vec<u8>)) -> String {
         jig_core::BlockBundle {
             manifest_bytes: &parts.0,
@@ -6714,6 +6703,17 @@ mod tests {
                 .iter()
                 .any(|c| c == cid)
     }
+
+    /// JEP-0005 rule 7b, for content: a post takes its channel's gate shared,
+    /// so while a key link holds it exclusive, a post signed by the old key
+    /// waits, unjudged, and is judged and ordered after the link. Wherever a
+    /// poster's membership is checked, it is then checked against the moved
+    /// membership.
+    ///
+    /// Today only a channel that is not open checks a poster's membership,
+    /// and those are `mls`, which take no key link yet; a restricted
+    /// plaintext channel is frozen. So this shows the order on an open
+    /// channel, where the post is still accepted. The refusal follows with
     /// the MLS leaf swap.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_old_keys_post_racing_its_key_link_is_judged_after_it() {
