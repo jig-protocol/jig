@@ -1150,12 +1150,17 @@ impl Session {
             | BlockKind::RoleAssign
             | BlockKind::RoleUnassign => Ok(Seen::Control),
             BlockKind::KeyLink => {
-                let channel_id = channel
-                    .map(|c| c.id)
-                    .filter(|id| !id.is_empty())
-                    .or_else(|| block.meta_str(jig_pipeline::ingest::CHANNEL_ID_KEY))
-                    .unwrap_or_default()
-                    .to_string();
+                // The link is held to the channel its effects are filed
+                // under. Read in a channel this device knows only by slug,
+                // there is no id to hold it to: it moves nothing here.
+                let channel_id = match channel {
+                    Some(c) if c.id.is_empty() => return Ok(Seen::Control),
+                    Some(c) => c.id.to_string(),
+                    None => block
+                        .meta_str(jig_pipeline::ingest::CHANNEL_ID_KEY)
+                        .unwrap_or_default()
+                        .to_string(),
+                };
                 let Some((old, new)) = jig_core::sequencer_move::key_link_dids(
                     &block.manifest.metadata,
                     &block.sender,
@@ -2765,6 +2770,35 @@ mod tests {
         ));
         bob2.link_settled(SERVER, "#sealed").unwrap();
         assert_eq!(bob2.linked_from(SERVER, "#sealed").unwrap(), None);
+    }
+
+    /// A key link is held to the channel it is read in: read in a channel
+    /// known only by slug, a link for another channel files nothing there.
+    #[test]
+    fn a_key_link_read_without_the_channels_id_moves_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let (bob_key, bob2_key) = (
+            jig_core::crypto::ed25519::generate_signing_key(),
+            jig_core::crypto::ed25519::generate_signing_key(),
+        );
+        let alice = session(root.path());
+        let bob = Session::open(root.path(), Identity::from_signing_key(bob_key.clone())).unwrap();
+        alice.create_group(SERVER, "#sealed").unwrap();
+        bob.observe(SERVER, &deliver(&add_block(&alice, "#sealed", &bob)));
+
+        let elsewhere = jig_pipeline::ingest_record::label_cid("#other-channel");
+        let by_slug = ReadIn {
+            key: "#sealed",
+            id: "",
+            slug: "#sealed",
+        };
+        let link = deliver(&key_link_block(&bob_key, &bob2_key, &elsewhere));
+        assert_eq!(
+            alice.observe_in(SERVER, Some(&by_slug), &link),
+            Seen::Control
+        );
+        assert!(alice.linked_leaves(SERVER, "#sealed").unwrap().is_empty());
+        alice.encrypt(SERVER, "#sealed", "hi").unwrap();
     }
 
     /// A join sent with no answer stays unconfirmed, the group it prepared
