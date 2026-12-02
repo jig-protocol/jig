@@ -72,7 +72,11 @@ enum ContractsCommand {
 
 /// `jig-server contracts ...`: works on the database only, never starts the
 /// server.
-fn run_contracts(contracts: ContractsCommand, db_path: &Path) -> Result<String, String> {
+fn run_contracts(
+    contracts: ContractsCommand,
+    db_path: &Path,
+    federation: &jig_config::v0_0_2_server::FederationSection,
+) -> Result<String, String> {
     use jig_server::v0_0_2_contract::{Operation, operate};
     let store = jig_pipeline::persist::SqliteStore::open(db_path)
         .map_err(|e| format!("opening {}: {e}", db_path.display()))?;
@@ -82,7 +86,7 @@ fn run_contracts(contracts: ContractsCommand, db_path: &Path) -> Result<String, 
         ContractsCommand::Refuse { offer } => Operation::Refuse(offer),
         ContractsCommand::End { offer } => Operation::End(offer),
     };
-    operate(&store, operation).map_err(|e| format!("{e:#}"))
+    operate(&store, federation, operation).map_err(|e| format!("{e:#}"))
 }
 
 /// The v0.0.2 pipeline's database: beside the configured one, with
@@ -372,7 +376,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     config.apply_overrides_explicit(args.db_path, env_db, args.bind, args.port);
 
     if let Some(Command::Contracts { contracts }) = args.command {
-        match run_contracts(contracts, &v0_0_2_db_path(&config)) {
+        match run_contracts(contracts, &v0_0_2_db_path(&config), &config.federation) {
             Ok(out) => println!("{out}"),
             Err(msg) => {
                 eprintln!("[jig-server] {msg}");
@@ -568,7 +572,7 @@ mod tests {
         let db = v0_0_2_db_path(&config);
         assert_eq!(db, dir.path().join("jig_v002.db"));
         assert_eq!(
-            run_contracts(ContractsCommand::List, &db).unwrap(),
+            run_contracts(ContractsCommand::List, &db, &config.federation).unwrap(),
             "no contract offers"
         );
         let err = run_contracts(
@@ -576,6 +580,7 @@ mod tests {
                 offer: "0123456789abcdef".into(),
             },
             &db,
+            &config.federation,
         )
         .unwrap_err();
         assert!(err.contains("no offer id starts with"), "{err}");
