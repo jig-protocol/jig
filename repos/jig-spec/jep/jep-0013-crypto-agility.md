@@ -30,8 +30,9 @@ It specifies:
    handshake, request proofs and the admission proof. Each has a size budget, and request
    proofs move out of HTTP headers.
 4. **One MLS ciphersuite:** ML-KEM-1024, AES-256-GCM, SHA-384 and ML-DSA-87.
-5. **AES-256-GCM for every protocol AEAD**, and TLS to jig endpoints that fails closed
-   without ML-KEM.
+5. **256-bit symmetric keys everywhere**, TLS to jig endpoints that fails closed without
+   ML-KEM, and server authentication by an ML-DSA-87 signature over each connection's TLS
+   exporter, so that nothing relies on the certificate.
 6. **An implementation gate**: known-answer vectors, fuzzed verification and an audit
    budget, in place of waiting for RFCs.
 7. **One 0.3 plan**, shipped with the crate rename.
@@ -43,9 +44,9 @@ It specifies:
 jig treats the curves it uses today as broken. This is a policy decision, not a
 cryptanalytic result, and it is deliberately more conservative than the public record:
 
-- **The NSA advisory of 2026-12-02** tells its audience to move to post-quantum
-  cryptography now. Public reading of it names Ed25519, excludes P-256 by implication, and
-  leaves the status of X25519 open.
+- **NSA, "Immediate Actions to Push Toward Post-Quantum" (2026-12-02)** tells its
+  audience to move to post-quantum cryptography now. Public reading of it names Ed25519,
+  excludes P-256 by implication, and leaves the status of X25519 open.
 - **Filippo Valsorda,
   ["What to Make of the NSA Advisory"](https://words.filippo.io/nsa-advisory/)**, reads the
   advisory as pointing at 256-bit elliptic curves as a class, P-256 and the Curve25519 family
@@ -269,7 +270,7 @@ The 0.2 objects that were raw signatures get COSE successors:
 | --- | --- |
 | Welcome `jig-handshake-welcome-v2` | `jig-handshake-welcome-v3` |
 | Peer proof `jig-handshake-peer-v1` | `jig-handshake-peer-v2` |
-| TLS binding `jig-tls-binding-v1` | `jig-tls-binding-v2` |
+| TLS binding `jig-tls-binding-v1` (static, over the certificate) | `jig-tls-binding-v2` (per connection, over the TLS exporter; section 5.3) |
 | Request proof `jig-request-auth-v2` | `jig-request-auth-v3` (section 3.3) |
 | Block signature (no domain string) | `jig-block-sig-v1`, signing the bundle's CID |
 | Admission proof `jig-admission-v2` | `jig-admission-v3` |
@@ -330,19 +331,21 @@ carries a solution is the admission proof, which moves to `jig-admission-v3` abo
 
 | jig suite | MLS ciphersuite | Code point |
 | --- | --- | --- |
-| `mls-pq` | `MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87` | the value draft-ietf-mls-pq-ciphersuites registers |
+| `mls-pq` | `MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87` | none assigned yet; openmls uses 0x0907 provisionally |
 | `mls` | `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` (0x0001) | refused |
 
-- **SHA-384, not SHA-512.** Earlier revisions of the draft named this suite with SHA-512.
-  Current revisions name it with SHA-384. openmls_traits 0.6
-  carries both variants behind its `draft-ietf-mls-pq-ciphersuites` feature, at provisional
-  values: 0x0906 for the SHA-512 variant and 0x0907 for the SHA-384 one. jig uses the SHA-384
-  suite.
+- **SHA-384, not SHA-512.** An early revision of the draft named this suite with SHA-512.
+  The current revision,
+  [draft-ietf-mls-pq-ciphersuites-06](https://datatracker.ietf.org/doc/html/draft-ietf-mls-pq-ciphersuites-06)
+  (July 2026), names it with SHA-384 and lists its code point as TBD11: IANA has assigned no
+  value yet. openmls_traits 0.6 carries both variants behind its
+  `draft-ietf-mls-pq-ciphersuites` feature, at provisional values: 0x0906 for the SHA-512
+  variant and 0x0907 for the SHA-384 one. jig uses the SHA-384 suite.
 - **The registry maps names to code points.** jig's suite registry (JEP-0001, D13) maps the
-  jig name `mls-pq` to one code point. If the draft changes the value before it becomes an
-  RFC, that is a registry change and a vector change, not a protocol change. Until the value
-  is final, 0.3 builds MUST pin the value the jig registry names and MUST NOT accept the
-  library's other provisional values.
+  jig name `mls-pq` to one code point: 0x0907 until IANA registers one, then the registered
+  value. Moving from the provisional value to the registered one is a registry change and a
+  vector change, not a protocol change. 0.3 builds MUST pin the value the jig registry names
+  and MUST NOT accept the library's other provisional values.
 - `require_ciphersuite` (#303) compares against `mls-pq` and refuses every other
   ciphersuite before running any of its crypto, for group infos, key packages and welcomes
   alike. The ungated path #303 documents (an inline Add verified in its own ciphersuite) is
@@ -368,29 +371,71 @@ rejoining): a device is a delegation, and rotating it is a new delegation and a 
 
 ## 5. Symmetric cryptography, hashes and transport
 
-### 5.1 AEADs and hashes
+### 5.1 Keys, AEADs and hashes
+
+The rule is **256-bit symmetric keys everywhere**. Under Grover's algorithm a 256-bit key
+keeps at least 128 bits of security against a quantum search.
 
 - **AES-256-GCM is the AEAD for every protocol use.** The only AES-128 in jig 0.2 is
   inside MLS ciphersuite 0x0001, which 0.3 refuses.
-- **Local storage keeps XChaCha20-Poly1305 with 256-bit keys.** Key files and sealed blobs
-  are encrypted under random 192-bit nonces, which AES-GCM's 96-bit nonces cannot match
-  safely at that volume. The key size is already 256 bits.
-- **Hashes stay BLAKE3-256**, and every security-relevant hash is used at its full 256 bits.
-  A digest truncated for a file name or a test vector is not a security boundary.
-- Under Grover's algorithm a 256-bit key keeps at least 128 bits of security against a
-  quantum search.
+- **Local storage keeps XChaCha20-Poly1305.** Its keys are already 256 bits. Key files and
+  sealed blobs are encrypted under random nonces, and XChaCha20's 192-bit nonces suit random
+  nonces better than AES-GCM's 96-bit ones.
+- **Hashes stay BLAKE3-256.**
+- **Identifiers derived from a hash keep at least 128 bits, and preferably the full 256.**
+  This covers every name, slug or key derived from a digest and compared for identity. A
+  digest shortened only to name a local file is not an identifier in this sense.
 
-### 5.2 Transport
+### 5.2 Key exchange
 
 TLS to a jig endpoint MUST negotiate a key exchange that includes ML-KEM, and a jig client
 MUST fail closed if it does not: no fallback to a classical group, and no retry without it.
-The implementation is on `feat/pq-transport`, and its JEP or this one's revision fixes the
-exact groups.
+The implementation is on `feat/pq-transport`, which covers key exchange only and defers to
+this section for authentication.
 
-TLS certificates are still classical WebPKI signatures. jig does not rely on them for
-identity: the server is authenticated by `jig-tls-binding-v2`, an ML-DSA-87 signature by the
-server's operational key over the TLS exporter. A forged certificate can carry a connection
-but cannot pass the binding.
+### 5.3 Server authentication
+
+A post-quantum key exchange keeps a passive recorder out. It does not stop an active
+impersonator, who can complete a post-quantum key exchange with the client as well as the
+real server can. That is stopped only by authenticating the server, and in 0.2 that rests on
+two classical signatures:
+
+- the server's TLS certificate is self-signed, with a P-256 key;
+- the server's ed25519 DID signs a binding to that certificate (`jig-tls-binding-v1`),
+  published at `/.well-known/jig`.
+
+Under this posture both can be forged. Moving only the binding to ML-DSA would not be
+enough: a static binding vouches for the certificate's key, and a broken P-256 gives up the
+real certificate's private key, which then passes the binding.
+
+0.3 therefore authenticates the server above TLS, per connection, and relies on the
+certificate for nothing:
+
+1. **Exporter.** After the TLS handshake, both sides derive 32 bytes from the TLS exporter
+   (RFC 5705 / RFC 8446 §7.5) with the label `EXPORTER-jig-channel-binding` and an empty
+   context. The value is unique to this connection and to its key exchange.
+2. **Server proof.** The server proves the connection with `jig-tls-binding-v2`, a
+   COSE_Sign1 by its ML-DSA-87 operational key whose payload is the exporter value, the
+   server's DID and the delegation's hash (`jig-kid`). The server's delegation travels with
+   it the first time.
+3. **Client check, first.** The client's first request on a connection fetches that proof
+   and carries no credentials, request proof or content. The client verifies the
+   delegation against the DID it expects, and the signature over its own exporter value. It
+   sends nothing else on that connection until the check passes, and on failure it closes
+   the connection.
+4. **No early data.** TLS 0-RTT is disabled for jig endpoints, since early data is sent
+   before the check.
+5. **Per connection.** A resumed or new connection has a new exporter value, and is checked
+   again.
+
+The certificate is then only a carrier: a client accepts whatever certificate the server
+presents, self-signed included, and an impersonator who holds the real certificate's key
+still cannot produce the proof without the server's ML-DSA-87 key.
+
+**Later.** ML-DSA X.509 certificates, specified by the IETF LAMPS working group, would move
+authentication into TLS itself. jig can adopt them once rustls supports them, through the
+gate in section 6. Until then the application-layer check is the authentication, and it
+stays as a second check afterwards.
 
 ## 6. Implementation gate
 
@@ -410,9 +455,17 @@ implementation of ML-KEM, ML-DSA or SLH-DSA is adopted only when:
 4. **Advisories are tracked.** `cargo deny` refuses any crate with an open advisory, as it
    does today.
 
-The reason is recent. RUSTSEC-2025-0144 (CVE-2026-22705) reported a timing side channel in
-the signing path of the `ml-dsa` crate, after release. KAT vectors alone do not find such a
-bug; fuzzing and audit are there for the bugs that vectors miss.
+The reason is recent. Two advisories against release candidates of the `ml-dsa` crate show
+how young these implementations are:
+
+- **RUSTSEC-2025-0144** (CVE-2026-22705, GHSA-hcp2-x6j4-29j7): a timing side channel in
+  signing.
+- **CVE-2026-24850** (GHSA-5x2r-hc65-25f9): verification accepted duplicate hint indices, so
+  one signature had more than one valid encoding. It affected v0.1.0-rc.2.
+
+Both are fixed in the 0.1.1 jig locks today. Neither is the kind of bug a known-answer
+vector finds: one is in timing, the other in what verification wrongly accepts. Fuzzing and
+an audit are there for those.
 
 The kill rule in section 2.3 applies the gate to the root: no passing SLH-DSA
 implementation means an ML-DSA-87 root.
@@ -429,7 +482,8 @@ implementation means an ML-DSA-87 root.
 4. Re-derived size limits (section 3.2), and request proofs in the body (section 3.3).
 5. `mls-pq` as the only suite, the MLS leaf key as a delegated key, and the ciphersuite gate
    with no ungated path (section 4).
-6. AES-256-GCM for protocol AEADs, and ML-KEM TLS that fails closed (section 5).
+6. 256-bit keys everywhere and full-width hash identifiers, ML-KEM TLS that fails
+   closed, and per-connection server authentication over the TLS exporter (section 5).
 7. The gate (section 6) passing in CI for every primitive, and the audit booked.
 8. Test vectors for all of the above (below).
 9. The removal of every ed25519 and X25519 code path, including from `jig-mls`. 0.3 does
@@ -446,6 +500,9 @@ substitution), OP-02 (false handshake answers), ID-04 (keys at rest).
 - **Downgrade.** No classical algorithm or suite is registered, so there is nothing to
   downgrade to. The algorithm comes from the DID or the delegation, and the suite from the
   channel's creation block, as before.
+- **Server impersonation.** A post-quantum key exchange does not authenticate the server.
+  The per-connection proof over the TLS exporter does (section 5.3), and the client sends
+  nothing before checking it.
 - **Algorithm confusion.** No verifier tries an algorithm because an object names it
   (section 1, rule 1), and roles are enforced (rule 3).
 - **Root compromise.** A stolen root key can sign delegations until the holder rotates.
@@ -496,6 +553,8 @@ Added with the implementation, under `jep/vectors/0013/`:
   as an operational key, and a revoked key, all of which MUST be refused;
 - `z` DIDs and ed25519-signed objects, which MUST be refused;
 - `jig-request-auth-v3` envelopes;
+- `jig-tls-binding-v2` proofs over a fixed exporter value, including one over another
+  connection's exporter value, which MUST be refused;
 - the NIST known-answer vectors the gate runs (section 6).
 
 Suite vectors for `mls-pq` go in `repos/jig-spec/vectors/suites/`.
@@ -531,6 +590,10 @@ cited. It was reviewed by the author.
   with it (section 2.3).
 - **The full public key in the DID.** It would make DIDs thousands of characters long, in
   every block, header, pin and name.
+- **A static ML-DSA binding over a classical certificate.** It vouches for the
+  certificate's key, so whoever recovers that key passes it (section 5.3).
+- **Relying on WebPKI certificates for server identity.** Their signatures are classical, and
+  a jig server's identity is its DID, not a domain name.
 - **Request proofs in HTTP headers.** At 0.3 sizes they exceed common header limits
   (section 3.3).
 - **Waiting for RFCs before adopting.** The FIPS standards fix the algorithms. The risk is
