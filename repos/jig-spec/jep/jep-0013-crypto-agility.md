@@ -118,8 +118,10 @@ vectors.
 
 Rules:
 
-1. **A verifier MUST take the algorithm from the signer's key**: the DID for a root
-   signature, and the delegation (section 2.2) for an operational signature. It MUST check
+1. **A verifier MUST take the algorithm from the signer's key**: for a root signature, the
+   root that signed it, as established by the DID and the rotation chain (section 2.3), so
+   the DID's `alg` for root 0 and the rotation's algorithm for every later root; for an
+   operational signature, the delegation (section 2.2). It MUST check
    that the object's own algorithm field, where it has one, names the same algorithm, and
    refuse the object if not. An algorithm field is never a reason to try another algorithm.
 2. **An unregistered or `refused` algorithm is refused** (fail closed). `ed25519` keeps its
@@ -224,14 +226,23 @@ the holder has already rotated away from, possibly because it was stolen. So:
    delegations they see in their transparency logs (JEP-0009), so the current sequence can
    be learned from witnesses as well as from the home server.
 2. **Sequence numbers only go up.** Once a verifier has seen rotation N, it refuses every
-   delegation that names a root sequence below N, and every rotation that does not extend
-   the chain it holds.
-3. **Refresh before first use.** Before a verifier accepts a delegation it has not seen
-   before, it refreshes the identity's root state from a witnessed checkpoint (JEP-0009) of a
-   transparency log that carries the identity's rotations. The home server's log counts only
-   through its witnessed checkpoints. A delegation whose root sequence is below the refreshed
-   one is refused. A verifier that cannot get witnessed state falls under item 4.
-4. **Residual risk.** A verifier that can reach no witnessed source can only check a
+   rotation that does not extend the chain it holds. A delegation signed by an earlier root
+   k < N is accepted only if it is included in a witnessed checkpoint whose group time is
+   earlier than the group time of the first witnessed checkpoint that includes rotation
+   k + 1, the rotation that superseded its root. Every other delegation from a superseded
+   root is refused.
+3. **Rotation does not revoke.** A delegation that passes item 2 stays valid after later
+   rotations, and so do the objects that name it, until a delegation revokes its key
+   (section 2.2). Rotating the root does not invalidate history; revoking a key is a
+   separate, explicit act.
+4. **Refresh before first use.** Before a verifier accepts a delegation it has not seen
+   before, it refreshes the identity's root state from the newest witnessed checkpoint
+   (JEP-0009) it can obtain of a transparency log that carries the identity's rotations. The
+   checkpoint MUST be consistent with, and no older than, any checkpoint of that log the
+   verifier already holds. The home server's log counts only through its witnessed
+   checkpoints. A verifier that cannot establish that it holds the newest witnessed state it
+   can obtain falls under item 5.
+5. **Residual risk.** A verifier that can reach no witnessed source can only check a
    delegation against the newest root state it already holds. If that state is stale, it
    can accept a delegation from a superseded root. Such a verifier SHOULD treat the result
    as provisional, show it as such, and re-verify once it can refresh. A provisional
@@ -287,8 +298,23 @@ standing. Every identity starts fresh at 0.3:
 - names re-registered under it (JEP-0004);
 - contacts re-established out of band, as for any new DID.
 
-Key links (JEP-0012) still exist in 0.3, between 0.3 DIDs, signed by operational keys of
-both sides.
+Key links (JEP-0012) still exist in 0.3, between 0.3 DIDs. For 0.3 this JEP amends
+JEP-0012's envelope and its DID rule as follows, and leaves the rest of JEP-0012 (payload,
+`domain` `jig-key-link-v1`, audiences, chain and fork rules) unchanged:
+
+- `old`, `new`, and every DID the payload names are `k` DIDs (section 2.1) in their
+  canonical lowercase spelling. A `z` DID is refused.
+- Each of the two signatures is made by that side's operational key with purpose `sign`
+  (section 2.2): first `old`'s, then `new`'s.
+- Each signature's protected header is the COSE `alg` of `ml-dsa-87` (section 1) and the
+  signer's delegation hash under `jig-kid` (section 3.1), and nothing else. Its unprotected
+  header is an empty map. `jig-kid` takes the place of JEP-0012's "no `kid`" rule.
+- Each signature is ML-DSA-87 over the `Sig_structure` with context `"Signature"`, the empty
+  body protected header, the signature's protected header, empty external AAD and the
+  payload, as JEP-0012 specifies for Ed25519, using the pure form with an empty FIPS 204
+  context (section 1, rule 5).
+- A verifier checks each signer's delegation against that DID's root (sections 2.2 and 2.3)
+  before it checks the signature.
 
 ## 3. Signed artefacts
 
@@ -550,9 +576,10 @@ substitution), OP-02 (false handshake answers), ID-04 (keys at rest).
   (section 1, rule 1), and roles are enforced (rule 3).
 - **Root compromise.** A stolen root key can sign delegations until the holder rotates.
   Pre-rotation stops it from rotating the identity away from the holder. After the rotation,
-  verifiers refuse its delegations once they have seen the rotation, which the witnessed logs
-  and the refresh rule in section 2.3 make prompt. A home server alone cannot hide a rotation,
-  because a verifier refreshes only from witnessed state. A verifier that cannot get witnessed
+  verifiers refuse its new delegations once they hold the rotation. How soon that happens
+  depends on how fresh the witnessed checkpoint a verifier refreshes from is (section 2.3,
+  item 4), so it is bounded by witnessing, not immediate. A home server alone cannot hide a
+  rotation, because a verifier refreshes only from witnessed state. A verifier that cannot get witnessed
   state is the residual risk named there.
 - **Backdated forgeries.** A stolen operational key can sign objects dated before its
   revocation, and a server the thief runs can log them anywhere in its own log. They are
@@ -618,6 +645,11 @@ Added with the implementation, under `jep/vectors/0013/`:
 - COSE objects signed by an operational key, including a mismatched `alg`, a root key used
   as an operational key, and a revoked key, all of which MUST be refused;
 - `z` DIDs and ed25519-signed objects, which MUST be refused;
+- a delegation from a superseded root that a witnessed checkpoint includes before the
+  rotation, which MUST be accepted, and the same delegation without that evidence, which
+  MUST be refused;
+- a 0.3 key link between two `k` DIDs, and one with a `z` DID or an Ed25519 signature, which
+  MUST be refused;
 - `jig-request-auth-v3` envelopes;
 - `jig-tls-binding-v2` proofs over a fixed exporter value, including one over another
   connection's exporter value, which MUST be refused;
