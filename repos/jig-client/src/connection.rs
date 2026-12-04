@@ -497,6 +497,23 @@ impl Client {
             None if scheme == "wss" => {
                 Some(std::sync::Arc::new(crate::tls::pq_system_roots_config()))
             }
+            // A jig server is reached over post-quantum key exchange only,
+            // whoever built the config: one that offers any other group is
+            // refused before anything is dialled.
+            Some(config) if scheme == "wss" => {
+                let outside = crate::tls::outside_policy(config.crypto_provider());
+                if !outside.is_empty() {
+                    return Err(ClientError::Connect(format!(
+                        "the TLS config offers key exchange groups outside the post-quantum \
+                         policy ({outside:?}); a jig server is reached over {:?} only",
+                        crate::tls::PQ_KX_GROUPS
+                            .iter()
+                            .map(|g| g.name())
+                            .collect::<Vec<_>>()
+                    )));
+                }
+                Some(config)
+            }
             tls => tls,
         };
         let (ws, _resp) = match tls {
@@ -1462,6 +1479,42 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.keep();
         Identity::generate_for_tests(&path)
+    }
+
+    /// A `wss` connection over a caller's TLS config that offers a classical
+    /// key exchange group is refused before anything is dialled; one held
+    /// to the post-quantum policy is not refused for it.
+    #[tokio::test]
+    async fn a_wss_config_with_classical_groups_is_refused() {
+        // Nothing listens here: a refusal that dialled would fail otherwise.
+        let url = "wss://127.0.0.1:9";
+        let classical = Arc::new(crate::tls::ca_config(crate::tls::fallback_provider()));
+        let refused = Client::connect_with_tls(
+            url,
+            test_identity(),
+            jig_pipeline::handshake::ClientOffer::default(),
+            Some(classical),
+        )
+        .await;
+        match refused {
+            Err(ClientError::Connect(why)) => {
+                assert!(why.contains("outside the post-quantum policy"), "{why}");
+            }
+            other => panic!("expected a refusal, got {:?}", other.err()),
+        }
+        let held = Client::connect_with_tls(
+            url,
+            test_identity(),
+            jig_pipeline::handshake::ClientOffer::default(),
+            Some(Arc::new(crate::tls::pq_ca_config())),
+        )
+        .await;
+        match held {
+            Err(ClientError::Connect(why)) => {
+                assert!(!why.contains("post-quantum policy"), "{why}");
+            }
+            other => panic!("nothing listens there, got {:?}", other.err()),
+        }
     }
 
     /// Spin up a tiny WS server on an ephemeral port. The handler closure

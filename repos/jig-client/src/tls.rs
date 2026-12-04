@@ -384,7 +384,7 @@ fn error_chain(e: &dyn std::error::Error) -> String {
 
 pub use jig_pipeline::tls_policy::{
     PQ_KX_GROUPS, fallback_provider, http_client, http_client_builder, install_default_provider,
-    pq_provider,
+    outside_policy, pq_provider,
 };
 
 /// A client config for a host a CA vouches for, by the Mozilla root store

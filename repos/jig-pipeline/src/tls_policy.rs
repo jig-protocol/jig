@@ -51,18 +51,24 @@ pub fn install_default_provider() {
     });
     let default = CryptoProvider::get_default()
         .expect("a process default is installed once install_default runs");
-    let classical: Vec<_> = default
-        .kx_groups
-        .iter()
-        .map(|g| g.name())
-        .filter(|name| !PQ_KX_GROUPS.iter().any(|pq| pq.name() == *name))
-        .collect();
+    let classical = outside_policy(default);
     assert!(
         classical.is_empty(),
         "the process TLS provider offers key exchange groups outside the post-quantum \
          policy ({classical:?}): something installed a default before \
          jig_pipeline::tls_policy::install_default_provider ran"
     );
+}
+
+/// The key exchange groups `provider` offers outside [`PQ_KX_GROUPS`]:
+/// empty when it holds to the policy.
+pub fn outside_policy(provider: &CryptoProvider) -> Vec<rustls::NamedGroup> {
+    provider
+        .kx_groups
+        .iter()
+        .map(|g| g.name())
+        .filter(|name| !PQ_KX_GROUPS.iter().any(|pq| pq.name() == *name))
+        .collect()
 }
 
 /// A reqwest client builder under this policy: the one way this workspace

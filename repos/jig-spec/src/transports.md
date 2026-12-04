@@ -51,15 +51,21 @@ classical group.
 **Why:** a recorded session whose key exchange is classical can be decrypted later by
 whoever breaks that group. The hybrid stays secret while either half holds.
 
-A third-party endpoint that is not a jig server and carries no secret (a suffix's web host
-serving its signed delegation document) MAY fall back to a classical group when it offers
-no other.
+A third-party endpoint that is not a jig server MAY fall back to a classical group when it
+offers no other, where its traffic carries no secret: a suffix's web host serving its signed
+delegation document. One exception carries a secret: the reference email bridge's
+connection to its email provider's API (Resend), which carries the API key and each
+message. It prefers post-quantum, takes a classical group when the provider offers no
+other, and says so in its log. The message travels on over classical email whatever this hop
+negotiates, so post-quantum here matters once both sender and recipient have left classical
+email.
 
 **Scope:** this covers the key exchange only. The server's TLS certificate, and the DID
 signature that vouches for it, are not post-quantum.
 
 **Status:** the reference server, nameserver, client and CLI offer and accept only
-`X25519MLKEM768` and `MLKEM768`.
+`X25519MLKEM768` and `MLKEM768` toward jig servers and nameservers. The two third-party
+endpoints above are the only ones that may fall back.
 
 ### Server Certificates
 
