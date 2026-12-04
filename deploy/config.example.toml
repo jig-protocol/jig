@@ -72,7 +72,8 @@ server_did_keyfile = "/var/lib/jig/server.key"
 
 # With [tls] enabled = false, say what is in front of the listener. Left
 # unset, plaintext is served only the public routes (/healthz,
-# /.well-known/jig, /metrics, the declared ruleset): everything else needs
+# /.well-known/jig, /metrics, the declared ruleset, the email bridge's
+# inbound webhook): everything else needs
 # post-quantum key exchange (transports.md).
 #   plaintext = "loopback-only"               # local clients only; boot refuses
 #                                             # it off loopback, and a request a

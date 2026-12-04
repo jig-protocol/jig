@@ -489,6 +489,10 @@ async fn serve_plain(
         let watched = shutdown.clone();
         shutdown.spawn_cut(async move {
             let shutdown = watched;
+            // A trusted proxy's connection carries a PROXY header or is
+            // closed, so it is relayed; any other peer reached the listener
+            // directly and is served as itself.
+            let relayed = proxy.as_deref().is_some_and(|p| p.trusts(peer.ip()));
             let peer = tokio::select! {
                 peer = client_addr(proxy.as_deref(), &mut tcp, peer) => peer,
                 () = shutdown.cancelled() => None,
@@ -496,9 +500,9 @@ async fn serve_plain(
             let Some(peer) = peer else {
                 return;
             };
-            // Behind PROXY protocol, another host relayed the connection:
-            // the post-quantum gate does not take it as local (`pq_gate`).
-            let via_proxy = proxy.is_some();
+            // A relayed connection is not taken as local by the post-quantum
+            // gate (`pq_gate`).
+            let via_proxy = relayed;
             let service = hyper::service::service_fn(
                 move |mut req: hyper::Request<hyper::body::Incoming>| {
                     req.extensions_mut()
@@ -1031,6 +1035,46 @@ mod tests {
         assert_eq!(exchange(bound, GET_ADDR).await, "");
 
         task.abort();
+    }
+
+    /// Under `plaintext = "loopback-only"` with PROXY protocol on, only a
+    /// connection a trusted proxy relayed is held by the gate: a local client
+    /// that reached the listener directly is served.
+    #[tokio::test]
+    async fn only_a_relayed_connection_counts_as_forwarded() {
+        use axum::routing::get;
+        let router = crate::pq_gate::layer(
+            Router::new().route("/content", get(|| async { "ok" })),
+            jig_client::tls::Unterminated {
+                loopback_only: true,
+                ..Default::default()
+            },
+        );
+        const GET_CONTENT: &[u8] = b"GET /content HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        for (trusted, relayed) in [("127.0.0.2", false), ("127.0.0.1", true)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bound = listener.local_addr().unwrap();
+            let task = tokio::spawn(serve_plain(
+                listener,
+                router.clone(),
+                Some(trusting(&[trusted])),
+                crate::shutdown::Shutdown::new(),
+            ));
+            let mut request = if relayed {
+                client_header(bound)
+            } else {
+                Vec::new()
+            };
+            request.extend_from_slice(GET_CONTENT);
+            let answer = exchange(bound, &request).await;
+            if relayed {
+                assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+                assert!(answer.contains("POST_QUANTUM_REQUIRED"), "{answer}");
+            } else {
+                assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            }
+            task.abort();
+        }
     }
 
     #[tokio::test]
