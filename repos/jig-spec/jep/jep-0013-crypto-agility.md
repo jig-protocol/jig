@@ -209,6 +209,10 @@ control:
 for the next root key. A **root rotation** is a COSE_Sign1 with domain `jig-root-rotation-v1`.
 It is signed by the current root, carries the next root's public key and algorithm,
 which MUST hash to the current `next`, and carries a new `next` for the key after that.
+It also carries `compromised`, a boolean that says whether the holder considers the root it
+supersedes stolen, and `keep`, a list of delegation hashes signed by that root that stay
+valid when `compromised` is true (item 3 below). `keep` MUST be empty when `compromised` is
+false.
 
 The point is that a stolen current root key cannot rotate the identity to an attacker's key:
 the attacker would also need the next key, which the holder keeps offline and has never
@@ -231,10 +235,13 @@ the holder has already rotated away from, possibly because it was stolen. So:
    earlier than the group time of the first witnessed checkpoint that includes rotation
    k + 1, the rotation that superseded its root. Every other delegation from a superseded
    root is refused.
-3. **Rotation does not revoke.** A delegation that passes item 2 stays valid after later
-   rotations, and so do the objects that name it, until a delegation revokes its key
-   (section 2.2). Rotating the root does not invalidate history; revoking a key is a
-   separate, explicit act.
+3. **Rotation does not revoke, unless it says so.** A delegation that passes item 2 stays
+   valid after later rotations, and so do the objects that name it, until a delegation
+   revokes its key (section 2.2). A rotation MAY mark the root it supersedes as compromised.
+   Every delegation signed by that root is then revoked, except those the rotation lists by
+   hash in `keep`; objects signed under a revoked key keep only the evidence rule of section
+   2.2. A holder who rotates because a root was stolen marks it compromised, and does not
+   have to find each delegation the thief signed.
 4. **Refresh before first use.** Before a verifier accepts a delegation it has not seen
    before, it refreshes the identity's root state from the newest witnessed checkpoint
    (JEP-0009) it can obtain of a transparency log that carries the identity's rotations. The
@@ -575,6 +582,9 @@ substitution), OP-02 (false handshake answers), ID-04 (keys at rest).
 - **Algorithm confusion.** No verifier tries an algorithm because an object names it
   (section 1, rule 1), and roles are enforced (rule 3).
 - **Root compromise.** A stolen root key can sign delegations until the holder rotates.
+  A rotation that marks the old root compromised revokes every delegation it signed except
+  those the holder lists in `keep`, so the thief's operational keys stop being valid with
+  the rotation, wherever their delegations were logged (section 2.3, item 3).
   Pre-rotation stops it from rotating the identity away from the holder. After the rotation,
   verifiers refuse its new delegations once they hold the rotation. How soon that happens
   depends on how fresh the witnessed checkpoint a verifier refreshes from is (section 2.3,
@@ -645,6 +655,8 @@ Added with the implementation, under `jep/vectors/0013/`:
 - COSE objects signed by an operational key, including a mismatched `alg`, a root key used
   as an operational key, and a revoked key, all of which MUST be refused;
 - `z` DIDs and ed25519-signed objects, which MUST be refused;
+- a delegation from a root that a later rotation marks compromised, witnessed before that
+  rotation: refused when the rotation's `keep` does not list it, accepted when it does;
 - a delegation from a superseded root that a witnessed checkpoint includes before the
   rotation, which MUST be accepted, and the same delegation without that evidence, which
   MUST be refused;
