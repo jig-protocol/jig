@@ -678,7 +678,9 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ck.cert.der().clone()).unwrap();
         let client_config = Arc::new(
-            rustls::ClientConfig::builder()
+            rustls::ClientConfig::builder_with_provider(jig_client::tls::pq_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         );

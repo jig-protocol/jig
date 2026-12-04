@@ -8,4 +8,11 @@ disallowed-methods = [
     { path = "reqwest::Client::builder", reason = "use jig_client::tls::http_client_builder (post-quantum TLS policy)" },
     { path = "reqwest::ClientBuilder::new", reason = "use jig_client::tls::http_client_builder (post-quantum TLS policy)" },
     { path = "reqwest::get", reason = "use jig_client::tls::http_client (post-quantum TLS policy)" },
+    # These install aws-lc-rs's default provider, classical groups included,
+    # as the process default when none is set, which then refuses the
+    # policy's own install. Name the provider: `builder_with_provider`.
+    { path = "rustls::ClientConfig::builder", reason = "use builder_with_provider(jig_client::tls::pq_provider())" },
+    { path = "rustls::ClientConfig::builder_with_protocol_versions", reason = "use builder_with_provider(jig_client::tls::pq_provider())" },
+    { path = "rustls::ServerConfig::builder", reason = "use builder_with_provider(jig_client::tls::pq_provider())" },
+    { path = "rustls::ServerConfig::builder_with_protocol_versions", reason = "use builder_with_provider(jig_client::tls::pq_provider())" },
 ]

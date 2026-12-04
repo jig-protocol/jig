@@ -36,16 +36,33 @@ pub fn fallback_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
-/// Make [`pq_provider`] the process default, once; a later call does nothing.
-/// reqwest and tungstenite read the default when given no config of their
-/// own, and reqwest panics without one.
+/// Make [`pq_provider`] the process default, once. reqwest and tungstenite
+/// read the default when given no config of their own, and reqwest panics
+/// without one.
+///
+/// Fails closed: when another default was installed first, it panics unless
+/// that default too offers only [`PQ_KX_GROUPS`]. A client built from it
+/// would otherwise take whatever groups it allows, classical ones included.
 pub fn install_default_provider() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        // Err only when another default is already installed: whoever did
-        // that chose it, and it stays.
+        // Err only when another default is already installed; checked below.
         let _ = CryptoProvider::install_default(Arc::unwrap_or_clone(pq_provider()));
     });
+    let default = CryptoProvider::get_default()
+        .expect("a process default is installed once install_default runs");
+    let classical: Vec<_> = default
+        .kx_groups
+        .iter()
+        .map(|g| g.name())
+        .filter(|name| !PQ_KX_GROUPS.iter().any(|pq| pq.name() == *name))
+        .collect();
+    assert!(
+        classical.is_empty(),
+        "the process TLS provider offers key exchange groups outside the post-quantum \
+         policy ({classical:?}): something installed a default before \
+         jig_pipeline::tls_policy::install_default_provider ran"
+    );
 }
 
 /// A reqwest client builder under this policy: the one way this workspace

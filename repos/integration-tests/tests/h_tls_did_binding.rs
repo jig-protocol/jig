@@ -38,7 +38,9 @@ fn did(key: &SigningKey) -> String {
 /// Serve `well_known` at every path over TLS with `cert`, for as many
 /// connections as come. Returns the base URL.
 async fn serve(cert: &Cert, well_known: serde_json::Value) -> String {
-    let config = ServerConfig::builder()
+    let config = ServerConfig::builder_with_provider(jig_client::tls::pq_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3")
         .with_no_client_auth()
         .with_single_cert(vec![cert.der.clone()], cert.key.clone_key())
         .expect("server config");
