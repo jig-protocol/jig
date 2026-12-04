@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod error;
+pub mod pq_gate;
 pub mod server;
 pub mod shutdown;
 pub mod v0_0_2;

@@ -354,6 +354,16 @@ listen = "{listen}"
 # either changes the server DID and breaks TOFU pinning for every client.
 server_did_keyfile = "{keyfile}"
 
+# With [tls] enabled = false, say what is in front of the listener. Left
+# unset, plaintext is served only the public routes (/healthz,
+# /.well-known/jig, /metrics, the declared ruleset): everything else needs
+# post-quantum key exchange (transports.md).
+#   plaintext = "loopback-only"               # local clients only; boot refuses
+#                                             # it off loopback, and a request a
+#                                             # proxy forwarded is refused
+#   tls_terminated_upstream = "post-quantum"  # a TLS terminator in front that
+#                                             # requires ML-KEM key exchange
+
 # channel-create and member-add are not optional extras — `jig channel create`
 # and `jig channel join` submit exactly these kinds. member-remove and
 # channel-promote back `jig channel kick/leave/promote`.

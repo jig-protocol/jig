@@ -300,6 +300,17 @@ where
     let addr = listener
         .local_addr()
         .map_err(|e| NameServerError::Other(e.into()))?;
+    if cfg.network.plaintext.is_some() && !addr.ip().is_loopback() {
+        return Err(other(format!(
+            "[network] plaintext = \"loopback-only\" serves plaintext with nothing in front, so it \
+             listens on loopback only, not {addr}. Behind a TLS terminator that requires \
+             post-quantum key exchange, set `tls_terminated_upstream = \"post-quantum\"` instead"
+        )));
+    }
+    // Post-quantum key exchange for everything but the public routes
+    // (`pq_gate`).
+    let mut app = app;
+    app.router = crate::pq_gate::layer(app.router, &cfg.network);
     let shutdown = crate::shutdown::Shutdown::new();
     let listening: tokio::task::JoinHandle<Result<()>> = if !cfg.tls.enabled {
         tracing::warn!(
@@ -328,7 +339,7 @@ where
             .material(&dir, &tls_names(&cfg.network.bind))
             .map_err(other)?;
         let (rustls_config, leaf) =
-            jig_config::tls::load_rustls_config(&cert, &key, jig_client::tls::pq_provider())
+            jig_config::tls::load_rustls_config(&cert, &key, jig_client::tls::server_provider())
                 .map_err(other)?;
         app.bind_tls_certificate(leaf.as_ref());
         tracing::info!("nameserver listening on https://{addr}");
@@ -455,16 +466,20 @@ async fn serve_connections(
         shutdown.spawn_cut(async move {
             let shutdown = watched;
             // What `into_make_service_with_connect_info` gave the plain
-            // listener: the rate limiter keys on it.
-            let service = hyper::service::service_fn(
-                move |mut req: hyper::Request<hyper::body::Incoming>| {
+            // listener: the rate limiter keys on it. Over TLS, the key
+            // exchange too, which the post-quantum gate reads (`pq_gate`).
+            let service = move |key_exchange: Option<jig_client::tls::KeyExchange>| {
+                hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
                     req.extensions_mut()
                         .insert(axum::extract::ConnectInfo(peer));
+                    if let Some(kx) = key_exchange {
+                        req.extensions_mut().insert(kx);
+                    }
                     router.clone().oneshot(req)
-                },
-            );
+                })
+            };
             match tls {
-                None => serve_connection(TokioIo::new(tcp), service, &shutdown).await,
+                None => serve_connection(TokioIo::new(tcp), service(None), &shutdown).await,
                 Some(acceptor) => {
                     let tls = tokio::select! {
                         tls = acceptor.accept(tcp) => match tls {
@@ -476,7 +491,22 @@ async fn serve_connections(
                         },
                         () = shutdown.cancelled() => return,
                     };
-                    serve_connection(TokioIo::new(tls), service, &shutdown).await;
+                    let key_exchange =
+                        tls.get_ref()
+                            .1
+                            .negotiated_key_exchange_group()
+                            .map(|group| jig_client::tls::KeyExchange {
+                                group: group.name(),
+                            });
+                    if let Some(kx) = key_exchange.filter(|kx| !kx.post_quantum()) {
+                        tracing::info!(
+                            %peer,
+                            group = ?kx.group,
+                            "classical TLS key exchange: this connection is served only the \
+                             public routes"
+                        );
+                    }
+                    serve_connection(TokioIo::new(tls), service(key_exchange), &shutdown).await;
                 }
             }
         });
@@ -1012,6 +1042,9 @@ mod tests {
             let mut cfg = scratch_config(&dir, "dj.jig");
             cfg.tls.enabled = tls;
             cfg.network.shutdown_drain_ms = drain_ms;
+            if !tls {
+                cfg.network.plaintext = Some(jig_config::v0_0_2_server::Plaintext::LoopbackOnly);
+            }
             let mut app = build_app_parts(&cfg).expect("build_app_parts");
             let did = app.v0_0_2_state.ns_did.to_did_jig_string();
             let (started_tx, started) = tokio::sync::mpsc::unbounded_channel();
@@ -1282,6 +1315,152 @@ mod tests {
             assert_eq!(peer.status(), StatusCode::OK, "tls={tls}");
             assert_eq!(peer.text().await.unwrap(), "127.0.0.1", "tls={tls}");
         }
+    }
+
+    fn challenge_path() -> String {
+        let did = jig_core::Did::from_ed25519_pubkey(&[7; 32]).to_did_jig_string();
+        format!("/v1/challenge?action=register&did={did}&name=alice@dj.jig")
+    }
+
+    /// A client with only classical key exchange completes the handshake and
+    /// is served the public routes; a challenge gets `403
+    /// POST_QUANTUM_REQUIRED`. A post-quantum client is served the challenge.
+    #[tokio::test]
+    async fn a_classical_client_is_served_only_the_public_routes() {
+        use tokio_rustls::rustls;
+        use tokio_rustls::rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+        use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
+        let served = Served::start("pq-gate", true, 5_000).await;
+        let cert = served._dir.0.join("nameserver/tls/self-signed.crt");
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_file_iter(&cert).unwrap() {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: vec![kx_group::X25519, kx_group::SECP256R1],
+            ..default_provider()
+        };
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let classical = jig_client::tls::http_client_builder()
+            .use_preconfigured_tls(tls)
+            .build()
+            .unwrap();
+        let url = |path: &str| served.url(path).replace("127.0.0.1", "localhost");
+        for path in ["/v1/health", "/.well-known/jig-ns", "/metrics"] {
+            let resp = classical.get(url(path)).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        }
+        let resp = classical.get(url(&challenge_path())).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["code"],
+            jig_client::tls::POST_QUANTUM_REQUIRED,
+            "{body}"
+        );
+
+        let resp = served
+            .client()
+            .get(served.url(&challenge_path()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// Under `[network] plaintext = "loopback-only"` a local request is
+    /// served and one a proxy forwarded is refused on content routes.
+    #[tokio::test]
+    async fn loopback_only_refuses_a_forwarded_request() {
+        let served = Served::start("pq-forwarded", false, 5_000).await;
+        let client = served.client();
+        let resp = client
+            .get(served.url(&challenge_path()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = client
+            .get(served.url(&challenge_path()))
+            .header("x-forwarded-proto", "https")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["code"],
+            jig_client::tls::POST_QUANTUM_REQUIRED,
+            "{body}"
+        );
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap()
+                .contains("tls_terminated_upstream"),
+            "{body}"
+        );
+        let resp = client
+            .get(served.url("/v1/health"))
+            .header("x-forwarded-proto", "https")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// Plaintext with neither `tls_terminated_upstream` nor `plaintext` set
+    /// serves only the public routes; `trust_proxy` under `loopback-only`
+    /// counts every request as forwarded.
+    #[tokio::test]
+    async fn plaintext_with_neither_setting_serves_only_the_public_routes() {
+        let dir = ScratchDir::new("pq-plain");
+        let mut cfg = scratch_config(&dir, "dj.jig");
+        let app = build_app_parts(&cfg).expect("build_app_parts");
+        let router = crate::pq_gate::layer(app.router.clone(), &cfg.network);
+        assert_eq!(get(&router, "/v1/health").await.0, StatusCode::OK);
+        let (status, body) = get(&router, &challenge_path()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["code"], jig_client::tls::POST_QUANTUM_REQUIRED);
+
+        cfg.network.plaintext = Some(jig_config::v0_0_2_server::Plaintext::LoopbackOnly);
+        let router = crate::pq_gate::layer(app.router.clone(), &cfg.network);
+        assert_eq!(get(&router, &challenge_path()).await.0, StatusCode::OK);
+        cfg.network.trust_proxy = true;
+        let router = crate::pq_gate::layer(app.router, &cfg.network);
+        assert_eq!(
+            get(&router, &challenge_path()).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    /// `[network] plaintext = "loopback-only"` on a listener that is not on
+    /// loopback refuses boot.
+    #[tokio::test]
+    async fn loopback_only_plaintext_on_another_address_refuses_boot() {
+        let dir = ScratchDir::new("pq-boot");
+        let mut cfg = scratch_config(&dir, "dj.jig");
+        cfg.network.plaintext = Some(jig_config::v0_0_2_server::Plaintext::LoopbackOnly);
+        let app = build_app_parts(&cfg).expect("build_app_parts");
+        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let err = serve_app_until(
+            &cfg,
+            app,
+            listener,
+            std::future::pending(),
+            std::future::pending,
+        )
+        .await
+        .expect_err("refused at boot")
+        .to_string();
+        assert!(
+            err.contains("loopback only") && err.contains("tls_terminated_upstream"),
+            "{err}"
+        );
     }
 
     #[test]

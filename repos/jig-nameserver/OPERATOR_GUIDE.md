@@ -142,6 +142,8 @@ The nameserver uses the **last** address in that header, the one your proxy appe
 
 A proxy in front of a nameserver for a `config` or `contract` suffix must pass TLS through (TCP or SNI passthrough), as for jig-server: clients accept only the certificate the nameserver's DID vouches for, and a proxy that terminates TLS presents its own. A passthrough proxy cannot add `X-Forwarded-For`, so leave `trust_proxy` off there. Only a DNS-rooted suffix's nameserver may sit behind a proxy that terminates TLS with a CA certificate.
 
+Everything but `/v1/health`, `/.well-known/jig-ns` and `/metrics` needs post-quantum key exchange. A nameserver that terminates TLS itself sees what each connection negotiated. Behind a proxy that terminates TLS it cannot, so set `[network] tls_terminated_upstream = "post-quantum"`, and only when that proxy requires ML-KEM key exchange (`X25519MLKEM768` or `MLKEM768`) from clients. Without it, the nameserver serves plaintext only the public routes. For a nameserver on loopback with nothing in front, set `[network] plaintext = "loopback-only"` instead: boot refuses it on any other address, and a request carrying `Forwarded` or `X-Forwarded-*`, or any request under `trust_proxy`, is refused on content routes.
+
 ## Signing key
 
 The nameserver signs every attestation with one key, and its DID is that key. A new key is a new nameserver identity: servers and clients whose delegation names the old DID stop accepting what the new one signs.

@@ -853,6 +853,9 @@ impl TestNameserver {
         ns_config.v0_0_2 = config;
 
         ns_config.tls.enabled = tls;
+        if !tls {
+            ns_config.network.plaintext = Some(jig_config::v0_0_2_server::Plaintext::LoopbackOnly);
+        }
         let app = jig_nameserver::server::build_app_parts(&ns_config).context("build_app_parts")?;
         let state = app.v0_0_2_state.clone();
 

@@ -123,11 +123,23 @@ impl JigServer {
         let router = router.layer(axum::extract::DefaultBodyLimit::max(
             crate::v0_0_2_limits::Limits::resolve(&self.config.limits).request_body,
         ));
+        // Post-quantum key exchange for everything but the public routes
+        // (`pq_gate`), outermost so nothing past it runs for a refusal.
+        let router =
+            crate::pq_gate::layer(router, crate::pq_gate::unterminated(&self.config.server));
         let drain = std::time::Duration::from_millis(self.config.server.shutdown_drain_ms);
 
         let addr: SocketAddr = format!("{}:{}", self.config.bind_address, self.config.port)
             .parse()
             .map_err(|e| ServerError::Config(format!("invalid bind address: {e}")))?;
+        if self.config.server.plaintext.is_some() && !addr.ip().is_loopback() {
+            return Err(ServerError::Config(format!(
+                "[server] plaintext = \"loopback-only\" serves plaintext with nothing in front, \
+                 so it listens on loopback only, not {addr}. Behind a TLS terminator that \
+                 requires post-quantum key exchange, set `tls_terminated_upstream = \
+                 \"post-quantum\"` instead"
+            )));
+        }
 
         let proxy =
             crate::proxy_protocol::ProxyProtocol::from_config(&self.config.server.proxy_protocol)
@@ -300,7 +312,7 @@ fn load_rustls_config(
     cert_path: &std::path::Path,
     key_path: &std::path::Path,
 ) -> Result<(RustlsServerConfig, CertificateDer<'static>)> {
-    jig_config::tls::load_rustls_config(cert_path, key_path, jig_client::tls::pq_provider())
+    jig_config::tls::load_rustls_config(cert_path, key_path, jig_client::tls::server_provider())
         .map_err(ServerError::Config)
 }
 
@@ -355,6 +367,20 @@ async fn serve_tls(
                 return;
             };
             let exporter = TlsExporter::of(tls.get_ref().1);
+            let key_exchange = tls
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| jig_client::tls::KeyExchange {
+                    group: group.name(),
+                });
+            if let Some(kx) = key_exchange.filter(|kx| !kx.post_quantum()) {
+                tracing::info!(
+                    %peer,
+                    group = ?kx.group,
+                    "classical TLS key exchange: this connection is served only the public routes"
+                );
+            }
             let service = hyper::service::service_fn(
                 move |mut req: hyper::Request<hyper::body::Incoming>| {
                     // What `into_make_service_with_connect_info` gives the
@@ -363,6 +389,10 @@ async fn serve_tls(
                         .insert(axum::extract::ConnectInfo(peer));
                     if let Some(exporter) = exporter {
                         req.extensions_mut().insert(exporter);
+                    }
+                    // What the post-quantum gate reads (`pq_gate`).
+                    if let Some(kx) = key_exchange {
+                        req.extensions_mut().insert(kx);
                     }
                     router.clone().oneshot(req)
                 },
@@ -466,10 +496,17 @@ async fn serve_plain(
             let Some(peer) = peer else {
                 return;
             };
+            // Behind PROXY protocol, another host relayed the connection:
+            // the post-quantum gate does not take it as local (`pq_gate`).
+            let via_proxy = proxy.is_some();
             let service = hyper::service::service_fn(
                 move |mut req: hyper::Request<hyper::body::Incoming>| {
                     req.extensions_mut()
                         .insert(axum::extract::ConnectInfo(peer));
+                    if via_proxy {
+                        req.extensions_mut()
+                            .insert(jig_client::tls::ViaProxyProtocol);
+                    }
                     router.clone().oneshot(req)
                 },
             );
@@ -534,29 +571,147 @@ mod tests {
             handshake_with(jig_client::tls::PQ_KX_GROUPS).await,
             Ok(rustls::NamedGroup::X25519MLKEM768)
         );
-        // A client that prefers a classical group still gets post-quantum.
-        assert_eq!(
-            handshake_with(&[kx_group::X25519, kx_group::X25519MLKEM768]).await,
-            Ok(rustls::NamedGroup::X25519MLKEM768)
-        );
         assert_eq!(
             handshake_with(&[kx_group::MLKEM768]).await,
             Ok(rustls::NamedGroup::MLKEM768)
         );
+        // rustls takes the group of the key share the client sent when the
+        // server supports it, so a client that leads with X25519 gets X25519
+        // and is held by the gate (`pq_gate`). Jig clients offer no
+        // classical group.
+        assert_eq!(
+            handshake_with(&[kx_group::X25519, kx_group::X25519MLKEM768]).await,
+            Ok(rustls::NamedGroup::X25519)
+        );
     }
 
-    /// A client offering only classical groups fails the handshake: there
-    /// is no fallback.
+    /// A client offering only classical groups completes the handshake, so a
+    /// health check or a webhook sender without ML-KEM still reaches the
+    /// server; the gate serves it only the public routes.
     #[tokio::test]
-    async fn a_client_offering_only_classical_groups_is_refused() {
+    async fn a_client_offering_only_classical_groups_is_served_only_the_allowlist() {
+        use axum::routing::{get, post};
         use rustls::crypto::aws_lc_rs::kx_group;
-        for classical in [
+
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let dir = tempdir().unwrap();
+        let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+        std::fs::write(&cert, ck.cert.pem()).unwrap();
+        std::fs::write(&key, ck.signing_key.serialize_pem()).unwrap();
+        let (rustls_config, _) = load_rustls_config(&cert, &key).unwrap();
+        let ok = || async { "ok" };
+        let router = Router::new()
+            .route("/healthz", get(ok))
+            .route("/.well-known/jig", get(ok))
+            .route("/metrics", get(ok))
+            .route("/_bridge/email/inbound", post(ok))
+            .route("/api/v1/channels", get(ok))
+            .route("/api/v1/ws", get(ok));
+        let router = crate::pq_gate::layer(router, jig_client::tls::Unterminated::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(serve_tls(
+            listener,
+            router,
+            rustls_config,
+            None,
+            crate::shutdown::Shutdown::new(),
+        ));
+
+        let client = |groups: &[&'static dyn rustls::crypto::SupportedKxGroup]| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(ck.cert.der().clone()).unwrap();
+            let provider = rustls::crypto::CryptoProvider {
+                kx_groups: groups.to_vec(),
+                ..rustls::crypto::aws_lc_rs::default_provider()
+            };
+            let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            jig_client::tls::http_client_builder()
+                .use_preconfigured_tls(tls)
+                .build()
+                .unwrap()
+        };
+        let base = format!("https://localhost:{port}");
+        let send = |client: &reqwest::Client, method: reqwest::Method, path: &str| {
+            let mut req = client.request(method, format!("{base}{path}"));
+            if path == "/api/v1/ws" {
+                req = req
+                    .header("connection", "upgrade")
+                    .header("upgrade", "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+            }
+            req.send()
+        };
+        let public = [
+            (reqwest::Method::GET, "/healthz"),
+            (reqwest::Method::GET, "/.well-known/jig"),
+            (reqwest::Method::GET, "/metrics"),
+            (reqwest::Method::POST, "/_bridge/email/inbound"),
+        ];
+        let held = [
+            (reqwest::Method::GET, "/api/v1/channels"),
+            (reqwest::Method::GET, "/api/v1/ws"),
+        ];
+
+        for groups in [
             &[kx_group::X25519][..],
             &[kx_group::SECP256R1, kx_group::SECP384R1][..],
         ] {
-            let refused = handshake_with(classical).await;
-            assert!(refused.is_err(), "{refused:?}");
+            let classical = client(groups);
+            for (method, path) in &public {
+                let resp = send(&classical, method.clone(), path).await.unwrap();
+                assert_eq!(resp.status(), 200, "{groups:?} {method} {path}");
+            }
+            for (method, path) in &held {
+                let resp = send(&classical, method.clone(), path).await.unwrap();
+                assert_eq!(resp.status(), 403, "{groups:?} {method} {path}");
+                let body: serde_json::Value = resp.json().await.unwrap();
+                assert_eq!(
+                    body["code"],
+                    jig_client::tls::POST_QUANTUM_REQUIRED,
+                    "{body}"
+                );
+            }
         }
+
+        let post_quantum = client(jig_client::tls::PQ_KX_GROUPS);
+        for (method, path) in public.iter().chain(&held) {
+            if *path == "/api/v1/ws" {
+                continue;
+            }
+            let resp = send(&post_quantum, method.clone(), path).await.unwrap();
+            assert_eq!(resp.status(), 200, "post-quantum {method} {path}");
+        }
+        task.abort();
+    }
+
+    /// `[server] plaintext = "loopback-only"` on an address other than
+    /// loopback refuses boot, pointing at `tls_terminated_upstream`.
+    #[tokio::test]
+    async fn loopback_only_plaintext_on_another_address_refuses_boot() {
+        let dir = tempdir().unwrap();
+        let mut config = ServerConfig {
+            database_path: dir.path().join("test.db"),
+            bind_address: "0.0.0.0".into(),
+            port: 0,
+            ..Default::default()
+        };
+        config.server.plaintext = Some(jig_config::v0_0_2_server::Plaintext::LoopbackOnly);
+        let server = JigServer::new(config).expect("server");
+        let err = server
+            .serve_until(std::future::pending(), std::future::pending)
+            .await
+            .expect_err("refused at boot")
+            .to_string();
+        assert!(
+            err.contains("loopback only") && err.contains("tls_terminated_upstream"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
