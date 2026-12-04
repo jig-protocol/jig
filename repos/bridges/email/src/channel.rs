@@ -21,7 +21,7 @@ pub fn thread_slug(did_a: &str, did_b: &str) -> String {
     h.update(b"|");
     h.update(pair[1].as_bytes());
     let digest = h.finalize();
-    format!("{THREAD_PREFIX}{}", hex::encode(&digest[..8]))
+    format!("{THREAD_PREFIX}{}", hex::encode(digest))
 }
 
 use jig_bridge_core::{SubmitDenied, SubmitHandle};
@@ -132,5 +132,19 @@ mod tests {
             );
         }
         assert_eq!(THREAD_PREFIX, jig_core::slug::EMAIL_PREFIX);
+    }
+
+    /// A pinned vector: the full SHA-256 digest of the sorted pair.
+    #[test]
+    fn a_pinned_thread_slug() {
+        let slug = thread_slug("did:jig:zB", "did:jig:zA");
+        assert_eq!(
+            slug,
+            "#email/0c16714c1f311aee7baeb62f4db6874f470424c7b10fd6c8d2df219b7bb193a8"
+        );
+        assert_eq!(
+            slug.len(),
+            THREAD_PREFIX.len() + jig_core::slug::HASH_SLUG_HEX_LEN
+        );
     }
 }

@@ -6997,7 +6997,7 @@ mod tests {
     async fn an_email_thread_is_created_only_through_the_bridge() {
         let ctx = roles_ctx();
         let who = random_signing_key();
-        let thread = "#email/0011223344556677";
+        let thread = &format!("#email/{}", "0011223344556677".repeat(4));
         let r = create_from(&ctx, &who, thread, local()).await;
         assert!(invalid_slug(&r), "client: {r:?}");
         let r = create_from(&ctx, &who, thread, IngestSource::AdminEndpoint).await;
@@ -7007,7 +7007,11 @@ mod tests {
         create_from(&ctx, &who, thread, IngestSource::Bridge)
             .await
             .expect("the bridge creates its thread");
-        for bad in ["#EMAIL/0011223344556677", "#email/xyz"] {
+        for bad in [
+            &format!("#EMAIL/{}", "0011223344556677".repeat(4)),
+            "#email/0011223344556677",
+            "#email/xyz",
+        ] {
             let r = create_from(&ctx, &who, bad, IngestSource::Bridge).await;
             assert!(invalid_slug(&r), "{bad}: {r:?}");
         }
@@ -7039,7 +7043,16 @@ mod tests {
         let bob = person();
         let r = create_from(&ctx, &alice.key, "#dm/xyz", local()).await;
         assert!(invalid_slug(&r), "{r:?}");
-        let r = create_from(&ctx, &alice.key, "#Dm/0011223344556677", local()).await;
+        // The 16-digit shape of earlier releases is refused, not read.
+        let r = create_from(&ctx, &alice.key, "#dm/0011223344556677", local()).await;
+        assert!(invalid_slug(&r), "{r:?}");
+        let r = create_from(
+            &ctx,
+            &alice.key,
+            &format!("#Dm/{}", "0011223344556677".repeat(4)),
+            local(),
+        )
+        .await;
         assert!(invalid_slug(&r), "{r:?}");
 
         // A well-formed DM slug still answers to the DM rule: an open,

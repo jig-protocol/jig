@@ -11,11 +11,11 @@
 //!   looks like another. A slug is never lowercased for its author; a
 //!   non-conforming one is refused.
 //! - **Reserved namespaces** are the only slugs with a `/`:
-//!   - `#dm/` and 16 lowercase hex digits ([`crate::dm::dm_slug`]), which
+//!   - `#dm/` and 64 lowercase hex digits ([`crate::dm::dm_slug`]), which
 //!     the server's DM rule further limits to the pair that derives it;
 //!   - `#jig/` and 1 to 59 characters from `[a-z0-9_-]`, created only by the
 //!     server itself (its manifest log is `#jig/manifest`);
-//!   - `#email/` and 16 lowercase hex digits, the email bridge's mail
+//!   - `#email/` and 64 lowercase hex digits, the email bridge's mail
 //!     threads, created only through the bridge.
 //!
 //!   Which namespace a slug claims is decided on its ASCII-lowercased form,
@@ -39,8 +39,10 @@ pub const EMAIL_PREFIX: &str = "#email/";
 pub const MAX_USER_SLUG_LEN: usize = 64;
 /// The longest name in `#jig/`, after the prefix.
 pub const MAX_JIG_NAME_LEN: usize = 59;
-/// The hex digits after `#dm/` and `#email/`.
-pub const HASH_SLUG_HEX_LEN: usize = 16;
+/// The hex digits after `#dm/` and `#email/`: a full 256-bit digest. An
+/// identifier derived from a hash keeps at least 128 bits, and these keep all
+/// 256.
+pub const HASH_SLUG_HEX_LEN: usize = 64;
 
 /// The class of a well-formed slug: an ordinary channel or one of the
 /// reserved namespaces.
@@ -129,7 +131,7 @@ pub fn is_reserved(slug: &str) -> bool {
 fn check_hex_tail(slug: &str, prefix: &'static str) -> Result<(), SlugError> {
     let bad = SlugError::BadReserved {
         prefix,
-        shape: "16 lowercase hex digits",
+        shape: "64 lowercase hex digits",
     };
     let tail = slug.strip_prefix(prefix).ok_or(bad.clone())?;
     if tail.len() == HASH_SLUG_HEX_LEN
@@ -207,8 +209,11 @@ mod tests {
         assert_eq!(classify_slug(&dm), Ok(SlugClass::Dm));
         for bad in [
             "#dm/xyz",
-            "#dm/0011223344556677aa",
-            "#dm/0011223344AABBCC",
+            // The 16-digit shape of earlier releases is refused, not read.
+            "#dm/0011223344556677",
+            &format!("#dm/{}", &"0".repeat(HASH_SLUG_HEX_LEN - 1)),
+            &format!("#dm/{}", &"0".repeat(HASH_SLUG_HEX_LEN + 1)),
+            &format!("#dm/{}", "0011223344AABBCC".repeat(4)),
             "#Dm/0011223344556677",
             "#DM/x",
         ] {
@@ -252,14 +257,17 @@ mod tests {
 
     #[test]
     fn email_threads_have_one_shape() {
+        let hex = "0011223344556677".repeat(4);
         assert_eq!(
-            classify_slug("#email/0011223344556677"),
+            classify_slug(&format!("#email/{hex}")),
             Ok(SlugClass::Email)
         );
         for slug in [
             "#email/x",
-            "#EMAIL/0011223344556677",
-            "#Email/0011223344556677",
+            // The 16-digit shape of earlier releases is refused, not read.
+            "#email/0011223344556677",
+            &format!("#EMAIL/{hex}"),
+            &format!("#Email/{hex}"),
         ] {
             assert!(
                 matches!(
