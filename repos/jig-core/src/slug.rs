@@ -211,8 +211,8 @@ mod tests {
             "#dm/xyz",
             // The 16-digit shape of earlier releases is refused, not read.
             "#dm/0011223344556677",
-            &format!("#dm/{}", &"0".repeat(HASH_SLUG_HEX_LEN - 1)),
-            &format!("#dm/{}", &"0".repeat(HASH_SLUG_HEX_LEN + 1)),
+            &format!("#dm/{}", "0".repeat(HASH_SLUG_HEX_LEN - 1)),
+            &format!("#dm/{}", "0".repeat(HASH_SLUG_HEX_LEN + 1)),
             &format!("#dm/{}", "0011223344AABBCC".repeat(4)),
             "#Dm/0011223344556677",
             "#DM/x",
