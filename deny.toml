@@ -40,19 +40,29 @@ ignore = true
 multiple-versions = "warn"
 wildcards = "allow"
 
-# rustls 0.23's DEFAULT crypto provider is aws-lc-rs, which needs cmake and a C
-# toolchain. Every rustls/tokio-rustls dependency in this workspace therefore sets
-# `default-features = false` and selects `ring` explicitly — but that is a
-# convention, and a convention only holds until someone adds a dependency that
-# pulls rustls with defaults on.
+# Every connection to or from a jig endpoint is post-quantum only: its
+# key exchange is X25519MLKEM768 or MLKEM768 (`jig_client::tls::pq_provider`).
+# Those groups come from rustls's aws-lc-rs provider, so every rustls,
+# tokio-rustls, rcgen and reqwest dependency here selects aws-lc-rs, and
+# none selects ring, which has no ML-KEM. aws-lc-rs is a C build: it needs
+# cmake and a C compiler on every target (zig cc on the musl targets).
 #
-# Two things go wrong when it slips, and neither is a compile error:
-#   - the one-line install and the Raspberry Pi target acquire a C build;
+# Two things go wrong if ring comes back, and neither is a compile error:
 #   - with BOTH providers enabled, `ClientConfig::builder()` panics at RUNTIME
-#     ("no process-level CryptoProvider available") rather than failing to build.
+#     ("no process-level CryptoProvider available") rather than failing to build;
+#   - a crate that picked ring would build its own TLS configs with only
+#     classical key exchange.
 #
 # Denying it makes the graph enforce what the comments ask for.
-deny = [{ name = "aws-lc-sys" }, { name = "aws-lc-rs" }]
+#
+# aws-lc-rs and aws-lc-sys: an exception, added 2026-12-04, held with
+# suspicion. Until then they were denied here, to keep a C build out of the
+# one-line install and the Raspberry Pi target. They came in for post-quantum
+# key exchange (ML-KEM), which ring does not have. Both are pinned exactly
+# (`=`) in jig-pipeline, with default features only (no `fips`, no
+# `bindgen`), so a bump is a decision. Revisit when a pure-Rust ML-KEM key
+# exchange provider for rustls is mature, and deny them again.
+deny = [{ name = "ring" }]
 
 [sources]
 unknown-registry = "deny"

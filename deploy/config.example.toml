@@ -36,7 +36,8 @@ port = 7117
 # Plaintext, for loopback or local testing only. A remote client over TLS
 # refuses a server whose welcome is not bound to its TLS session, so anything
 # in front of jig-server must pass TLS through (TCP or SNI passthrough), not
-# terminate it:
+# terminate it. Plaintext also needs [server] plaintext or
+# tls_terminated_upstream, below, to serve more than the public routes:
 # enabled = false
 
 # SET THIS WHEN YOU SERVE A CERTIFICATE ISSUED FOR A HOSTNAME. It is the
@@ -68,6 +69,17 @@ listen = "100.x.y.z:7117"
 # pinning for every client. A raw server.key from an older release is refused
 # until `jig-server keys seal` converts it.
 server_did_keyfile = "/var/lib/jig/server.key"
+
+# With [tls] enabled = false, say what is in front of the listener. Left
+# unset, plaintext is served only the public routes (/healthz,
+# /.well-known/jig, /metrics, the declared ruleset, the email bridge's
+# inbound webhook): everything else needs
+# post-quantum key exchange (transports.md).
+#   plaintext = "loopback-only"               # local clients only; boot refuses
+#                                             # it off loopback, and a request a
+#                                             # proxy forwarded is refused
+#   tls_terminated_upstream = "post-quantum"  # a TLS terminator in front that
+#                                             # requires ML-KEM key exchange
 
 # channel-create, member-add and channel-archive are not optional extras:
 # `jig channel create`, `jig channel join` and `jig channel delete` submit

@@ -69,7 +69,8 @@ nothing per request, except an info line for each allowlisted registration. Othe
   `min_effort` means the controller has raised it: the queue was full in a recent window.
   It costs one challenge, which expires in 60 s, and one of your 60 challenges a minute.
   Against a self-signed certificate, curl needs `-k`; the number is only a reading, and the
-  offer that carries it is signed.
+  offer that carries it is signed. The challenge needs post-quantum key exchange: a curl
+  whose TLS library has no ML-KEM (OpenSSL before 3.5) gets `403 POST_QUANTUM_REQUIRED`.
 - **Refusals.** Count `503` responses with code `REGISTRATION_BUSY` at your proxy, if you
   have one, or ask users for the `Retry-After` they were given.
 - **The suffix's mode.** `GET /v1/suffixes` lists each suffix and whether its registration

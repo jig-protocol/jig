@@ -395,6 +395,12 @@ pub struct NetworkConfig {
     /// waits for the requests in flight before it cuts them (#438). `0` cuts
     /// at once; at most [`MAX_SHUTDOWN_DRAIN_MS`].
     pub shutdown_drain_ms: u64,
+    /// As jig-server's `[server] tls_terminated_upstream`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_terminated_upstream: Option<jig_config::v0_0_2_server::TlsTerminatedUpstream>,
+    /// As jig-server's `[server] plaintext`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plaintext: Option<jig_config::v0_0_2_server::Plaintext>,
 }
 
 /// The default `[network] max_body_bytes`.
@@ -427,11 +433,22 @@ impl Default for NetworkConfig {
             proxy_ip_header: default_proxy_header(),
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             shutdown_drain_ms: DEFAULT_SHUTDOWN_DRAIN_MS,
+            tls_terminated_upstream: None,
+            plaintext: None,
         }
     }
 }
 
 impl NetworkConfig {
+    /// What this listener may assume of a request it did not terminate TLS
+    /// for ([`jig_client::tls::Unterminated`]).
+    pub fn unterminated(&self) -> jig_client::tls::Unterminated {
+        jig_client::tls::Unterminated {
+            post_quantum_upstream: self.tls_terminated_upstream.is_some(),
+            loopback_only: self.plaintext.is_some(),
+        }
+    }
+
     fn from_env() -> Self {
         let mut cfg = Self::default();
         if let Ok(bind) = std::env::var("JIG_NS_BIND") {

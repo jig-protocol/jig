@@ -4,6 +4,7 @@ pub mod auth;
 pub mod config;
 pub mod error;
 pub mod handler;
+pub mod pq_gate;
 pub mod proxy_protocol;
 pub mod runtime;
 pub mod server;

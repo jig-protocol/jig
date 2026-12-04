@@ -36,6 +36,20 @@ hex = { workspace = true }
 cid = { workspace = true }
 chrono = { workspace = true }
 reqwest = { workspace = true }
+# The TLS key exchange policy (`tls_policy`): aws-lc-rs, post-quantum only.
+# Already in the graph through reqwest.
+rustls = { version = "0.23", default-features = false, features = [
+    "aws_lc_rs",
+    "logging",
+    "std",
+    "tls12",
+] }
+# The provider behind `tls_policy`, and the C library under it. A C crypto
+# library in every binary's TLS: pinned exactly, so a bump is a decision, and
+# default features only (no `fips`, no `bindgen`). Revisit when a pure-Rust
+# ML-KEM key exchange provider for rustls is mature.
+aws-lc-rs = "=1.19.0"
+aws-lc-sys = "=0.47.0"
 
 [features]
 # Runs blocks: `executor::BlockExecutor` and the renders ingest does. On by default; jig-nameserver

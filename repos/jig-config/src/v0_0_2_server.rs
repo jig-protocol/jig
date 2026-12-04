@@ -249,6 +249,36 @@ pub struct ServerSection {
     /// that predates `ends`. Off by default in v0.2.x, so removes from
     /// v0.2.0 clients still land; planned to default on in v0.3.
     pub require_remove_ends: bool,
+    /// A terminator in front of this listener that requires post-quantum key
+    /// exchange (`"post-quantum"`): requests that reach it without TLS this
+    /// server terminated are served as post-quantum ones. Unset, they are
+    /// served only the public routes, unless `plaintext` says otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_terminated_upstream: Option<TlsTerminatedUpstream>,
+    /// `"loopback-only"`: this listener serves plaintext on a loopback
+    /// address with nothing terminating TLS in front of it, for local use and
+    /// tests. Refused at boot on any other address. A request that a proxy
+    /// relayed (`Forwarded`, `X-Forwarded-*`, PROXY protocol) is still served
+    /// only the public routes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plaintext: Option<Plaintext>,
+}
+
+/// `[server] tls_terminated_upstream`.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TlsTerminatedUpstream {
+    /// The terminator requires post-quantum key exchange; it carries the
+    /// transport rule (transports.md) for this listener.
+    PostQuantum,
+}
+
+/// `[server] plaintext`.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Plaintext {
+    /// Plaintext on loopback, with nothing in front.
+    LoopbackOnly,
 }
 
 /// The default `[server] max_future_skew_ms`: five minutes.
@@ -327,6 +357,8 @@ impl Default for ServerSection {
             proxy_protocol: ProxyProtocolSection::default(),
             shutdown_drain_ms: DEFAULT_SHUTDOWN_DRAIN_MS,
             require_remove_ends: false,
+            tls_terminated_upstream: None,
+            plaintext: None,
         }
     }
 }

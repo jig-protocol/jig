@@ -86,7 +86,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let out = args.get(5).cloned();
 
-    let http = reqwest::Client::builder()
+    let http = jig_client::tls::http_client_builder()
         .pool_max_idle_per_host(writers)
         .build()?;
     let info: Value = http

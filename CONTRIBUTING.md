@@ -40,7 +40,7 @@ Use the pull request template: what changed and why, a test plan, whether the sp
 
 ## Building and testing
 
-The Cargo workspace is [`repos/`](repos/), not the repository root. `rust-toolchain.toml` at the root is the toolchain CI uses, with the `wasm32-unknown-unknown` target; rustup installs it on its own. You also need a C compiler (SQLite is built from source), and `cargo-nextest`; `scripts/dev-setup.sh` checks for both.
+The Cargo workspace is [`repos/`](repos/), not the repository root. `rust-toolchain.toml` at the root is the toolchain CI uses, with the `wasm32-unknown-unknown` target; rustup installs it on its own. You also need a C compiler and cmake (SQLite and AWS-LC, the TLS crypto, are built from source), and `cargo-nextest`; `scripts/dev-setup.sh` checks for all three.
 
 ```bash
 cd repos

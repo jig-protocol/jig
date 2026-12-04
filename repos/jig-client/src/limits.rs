@@ -197,17 +197,15 @@ mod tests {
         let acceptor = tls.then(|| {
             use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
             let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-            let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(ck.cert.der().to_vec())],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der())),
-            )
-            .unwrap();
+            let config = rustls::ServerConfig::builder_with_provider(crate::tls::pq_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(ck.cert.der().to_vec())],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der())),
+                )
+                .unwrap();
             tokio_rustls::TlsAcceptor::from(Arc::new(config))
         });
         tokio::spawn(async move {
@@ -230,7 +228,7 @@ mod tests {
     }
 
     async fn get(url: &str) -> reqwest::Response {
-        reqwest::Client::builder()
+        crate::tls::http_client_builder()
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap()

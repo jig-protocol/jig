@@ -25,7 +25,7 @@ async fn since_of(
     );
     let audience = audience_for(&url).await;
     let proof = ReadProof::sign(who, &audience, "GET", signable_path(&url));
-    let mut req = reqwest::Client::new().get(&url);
+    let mut req = jig_client::tls::http_client().get(&url);
     for (name, value) in proof.headers() {
         req = req.header(name, value);
     }

@@ -84,7 +84,13 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 clap = { version = "4.0", features = ["derive", "env"] }
 
 # HTTP client
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# No crypto provider of reqwest's own: it would be ring, which has no
+# post-quantum key exchange. A client that reaches a jig endpoint takes its
+# config from `jig_client::tls`; any other uses the process default, aws-lc-rs.
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "rustls-tls-webpki-roots-no-provider",
+] }
 
 # Networking
 axum = "0.8"

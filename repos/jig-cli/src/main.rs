@@ -833,6 +833,9 @@ const EXIT_NO_KEY_SLOT: u8 = 78;
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    // Post-quantum TLS key exchange only, before anything builds a TLS config
+    // (`jig_client::tls::install_default_provider`).
+    jig_client::tls::install_default_provider();
     match run().await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {

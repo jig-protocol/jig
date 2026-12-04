@@ -84,7 +84,10 @@ impl ServerCertVerifier for NoCertVerifier {
 /// Build a tokio-tungstenite `Connector` that disables server cert
 /// verification entirely. Returned only when the antipattern flag is set.
 pub fn build_insecure_connector() -> Connector {
-    let config = ClientConfig::builder()
+    // It checks no certificate, but the key exchange is post-quantum still.
+    let config = ClientConfig::builder_with_provider(jig_client::tls::pq_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("aws-lc-rs supports TLS 1.3")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
         .with_no_client_auth();

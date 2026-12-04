@@ -15,7 +15,9 @@ use integration_tests::harness::*;
 use jig_config::v0_0_2_server::{DebugSection, IdentitySection, JigServerConfig};
 
 async fn well_known(server: &TestJigServer) -> serde_json::Value {
-    reqwest::get(format!("{}/.well-known/jig", server.http_url()))
+    jig_client::tls::http_client()
+        .get(format!("{}/.well-known/jig", server.http_url()))
+        .send()
         .await
         .expect("GET well-known")
         .json()

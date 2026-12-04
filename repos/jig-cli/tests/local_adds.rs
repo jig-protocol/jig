@@ -73,7 +73,7 @@ async fn available(server: &TestJigServer, did: &str) -> u64 {
         "GET",
         signable_path(&url),
     );
-    let mut req = reqwest::Client::new().get(&url);
+    let mut req = jig_client::tls::http_client().get(&url);
     for (name, value) in proof.headers() {
         req = req.header(name, value);
     }
@@ -92,7 +92,7 @@ async fn reach_status(server: &TestJigServer, did: &str) -> u16 {
         "GET",
         signable_path(&url),
     );
-    let mut req = reqwest::Client::new().get(&url);
+    let mut req = jig_client::tls::http_client().get(&url);
     for (name, value) in proof.headers() {
         req = req.header(name, value);
     }

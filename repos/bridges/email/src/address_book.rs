@@ -54,7 +54,12 @@ impl AddressBook {
             bridge_secret,
             strip_plus_tags,
             ttl_secs,
-            http: reqwest::Client::new(),
+            // A jig nameserver, asked with the bridge secret: post-quantum
+            // key exchange only.
+            http: jig_client::tls::http_client_builder()
+                .use_preconfigured_tls(jig_client::tls::pq_ca_config())
+                .build()
+                .expect("reqwest client"),
         }
     }
 

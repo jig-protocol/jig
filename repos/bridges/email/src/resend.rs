@@ -33,7 +33,25 @@ impl ResendProvider {
         Self {
             api_key,
             webhook_secret,
-            http: reqwest::Client::new(),
+            // FALLBACK: Resend is a third party, and the one that carries a
+            // secret (the API key, and each message). Post-quantum is offered
+            // first; a classical key exchange is taken when Resend offers no
+            // other. The message goes on over classical email whatever this
+            // hop negotiates, so post-quantum here matters once both sender
+            // and recipient have left classical email; refusing it until
+            // then would only stop the bridge.
+            http: {
+                tracing::info!(
+                    "email bridge: the Resend API client takes a classical TLS key exchange \
+                     when Resend offers no post-quantum one"
+                );
+                jig_client::tls::http_client_builder()
+                    .use_preconfigured_tls(jig_client::tls::ca_config(
+                        jig_client::tls::fallback_provider(),
+                    ))
+                    .build()
+                    .expect("reqwest client")
+            },
         }
     }
 }
