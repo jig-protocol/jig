@@ -189,10 +189,13 @@ Revocation cannot rest on a time the signer chose, because whoever stole the key
 forgery before the revocation. So validity is anchored to evidence the signer does not
 control:
 
-- An object signed by a revoked key stays valid only if a server proves it existed before
-  the revocation: a server receipt or an `ingest` record for the object, signed by that
-  server, whose position in the server's log precedes the revoking delegation's first
-  appearance in the logs of section 2.3.
+- An object signed by a revoked key stays valid only if a server receipt or `ingest` record
+  for the object is included in a witnessed checkpoint (JEP-0009 rule 33, counted at the
+  ruleset's `witness_threshold`) whose group time is earlier than the group time of the
+  first witnessed checkpoint that includes the revoking delegation. A position in an
+  unwitnessed log, or one compared across two logs, is not evidence. A checkpoint from a log
+  with no witnesses (`witness_threshold` of 0) is not witnessed for this purpose, since its
+  time is its owner's.
 - Every other object signed by a revoked key is refused, whatever time it claims.
 - An object that was accepted before the revocation and has no such evidence is refused
   when it is next verified. A holder who revokes a key accepts that cost.
@@ -224,10 +227,11 @@ the holder has already rotated away from, possibly because it was stolen. So:
    delegation that names a root sequence below N, and every rotation that does not extend
    the chain it holds.
 3. **Refresh before first use.** Before a verifier accepts a delegation it has not seen
-   before, it refreshes the identity's root state from the home server's log or a
-   transparency log. A delegation whose root sequence is below the refreshed one is
-   refused.
-4. **Residual risk.** A verifier that can reach none of these sources can only check a
+   before, it refreshes the identity's root state from a witnessed checkpoint (JEP-0009) of a
+   transparency log that carries the identity's rotations. The home server's log counts only
+   through its witnessed checkpoints. A delegation whose root sequence is below the refreshed
+   one is refused. A verifier that cannot get witnessed state falls under item 4.
+4. **Residual risk.** A verifier that can reach no witnessed source can only check a
    delegation against the newest root state it already holds. If that state is stale, it
    can accept a delegation from a superseded root. Such a verifier SHOULD treat the result
    as provisional, show it as such, and re-verify once it can refresh. A provisional
@@ -546,12 +550,15 @@ substitution), OP-02 (false handshake answers), ID-04 (keys at rest).
   (section 1, rule 1), and roles are enforced (rule 3).
 - **Root compromise.** A stolen root key can sign delegations until the holder rotates.
   Pre-rotation stops it from rotating the identity away from the holder. After the rotation,
-  verifiers refuse its delegations once they have seen the rotation, which the logs and the
-  refresh rule in section 2.3 make prompt. A verifier that cannot refresh is the residual
-  risk named there.
+  verifiers refuse its delegations once they have seen the rotation, which the witnessed logs
+  and the refresh rule in section 2.3 make prompt. A home server alone cannot hide a rotation,
+  because a verifier refreshes only from witnessed state. A verifier that cannot get witnessed
+  state is the residual risk named there.
 - **Backdated forgeries.** A stolen operational key can sign objects dated before its
-  revocation. They are refused unless a server proves they existed before the revocation
-  (section 2.2). A holder who loses
+  revocation, and a server the thief runs can log them anywhere in its own log. They are
+  refused unless a witnessed checkpoint with an earlier group time than the revocation's
+  includes them (section 2.2). Neither the signer's clock nor a position in one server's log
+  counts. A holder who loses
   both the current and the committed next root key has lost the identity.
 - **Delegation availability.** A reader that cannot fetch a delegation cannot verify the
   objects that name it, and refuses them. That is why servers store each delegation
@@ -568,7 +575,7 @@ substitution), OP-02 (false handshake answers), ID-04 (keys at rest).
 
 # Open Questions
 
-1. **Per-session request authentication (for DJ).** Section 3.3 signs every request, at
+1. **Per-session request authentication (for the author).** Section 3.3 signs every request, at
    about 4.7 KB each, and makes authenticated reads `POST`s. The alternative is one
    body-signed `jig-request-auth-v3` proof that establishes a session bound to the
    connection's TLS exporter (section 5.3). Later requests on that connection would carry a
@@ -604,8 +611,9 @@ The transport work is on `feat/pq-transport`.
 Added with the implementation, under `jep/vectors/0013/`:
 - `k` DIDs for an SLH-DSA root and, for the kill rule, an ML-DSA-87 root;
 - delegations, revocations and root rotations, including a rotation whose key does not
-  match its commitment, a delegation naming a root sequence below one already seen, and an
-  object signed by a revoked key with no earlier server evidence, all of which MUST be
+  match its commitment, a delegation naming a root sequence below one already seen, an
+  object signed by a revoked key with no earlier witnessed evidence, and a receipt for such
+  an object that an unwitnessed log orders before the revocation, all of which MUST be
   refused;
 - COSE objects signed by an operational key, including a mismatched `alg`, a root key used
   as an operational key, and a revoked key, all of which MUST be refused;
