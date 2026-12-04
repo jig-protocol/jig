@@ -239,8 +239,10 @@ the holder has already rotated away from, possibly because it was stolen. So:
    valid after later rotations, and so do the objects that name it, until a delegation
    revokes its key (section 2.2). A rotation MAY mark the root it supersedes as compromised.
    Every delegation signed by that root is then revoked, except those the rotation lists by
-   hash in `keep`; objects signed under a revoked key keep only the evidence rule of section
-   2.2. A holder who rotates because a root was stolen marks it compromised, and does not
+   hash in `keep`. Objects signed under a delegation so revoked are refused, whatever
+   evidence of time they carry; the evidence rule of section 2.2 does not apply to them. A
+   holder who leaves a legitimate delegation out of `keep` loses the objects signed under
+   it. A holder who rotates because a root was stolen marks it compromised, and does not
    have to find each delegation the thief signed.
 4. **Refresh before first use.** Before a verifier accepts a delegation it has not seen
    before, it refreshes the identity's root state from the newest witnessed checkpoint
@@ -585,7 +587,11 @@ substitution), OP-02 (false handshake answers), ID-04 (keys at rest).
 - **Root compromise.** A stolen root key can sign delegations until the holder rotates.
   A rotation that marks the old root compromised revokes every delegation it signed except
   those the holder lists in `keep`, so the thief's operational keys stop being valid with
-  the rotation, wherever their delegations were logged (section 2.3, item 3).
+  the rotation, wherever their delegations were logged (section 2.3, item 3). The refusal is
+  retroactive: objects signed under those keys are refused even if they were witnessed
+  before the rotation, because a compromised mark says the keys were never the holder's.
+  Listing every legitimate delegation in `keep` is the holder's responsibility; one left out
+  takes its objects with it.
   Pre-rotation stops it from rotating the identity away from the holder. After the rotation,
   verifiers refuse its new delegations once they hold the rotation. How soon that happens
   depends on how fresh the witnessed checkpoint a verifier refreshes from is (section 2.3,
@@ -621,6 +627,11 @@ substitution), OP-02 (false handshake answers), ID-04 (keys at rest).
    session instead of per request and keeps `GET`. It costs session state on the server, a
    MAC key to derive and expire, and a rule for what a token may authorise without a fresh
    signature.
+
+2. **A refused object inside a hash-linked history** (a channel's blocks, a key-link
+   chain). A revocation (section 2.2) or a compromised mark (section 2.3) can refuse an
+   object that later objects build on. How a reader shows the gap, and whether later objects
+   that build on it stay valid, is left to the 0.3 implementation.
 
 # Backwards Compatibility
 
@@ -658,6 +669,8 @@ Added with the implementation, under `jep/vectors/0013/`:
 - `z` DIDs and ed25519-signed objects, which MUST be refused;
 - a delegation from a root that a later rotation marks compromised, witnessed before that
   rotation: refused when the rotation's `keep` does not list it, accepted when it does;
+- an object signed under a delegation that a compromised mark revokes, witnessed before the
+  rotation, which MUST be refused;
 - a delegation from a superseded root that a witnessed checkpoint includes before the
   rotation, which MUST be accepted, and the same delegation without that evidence, which
   MUST be refused;
