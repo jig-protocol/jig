@@ -427,7 +427,21 @@ async fn handle_socket(
                     match msg {
                         // Every frame costs its sender's address, signed or not:
                         // one upgraded connection is not a licence to flood.
-                        Message::Text(_) if ip.is_some_and(|ip| !state.auth.charge_ip(ip)) => {
+                        // The second record of a peer's fork pair goes the
+                        // way the first went ([`Heads::take_from_peer`]),
+                        // here too: a pair is not split at the address.
+                        Message::Text(text)
+                            if ip.is_some_and(|ip| !state.auth.charge_ip(ip))
+                                && !second_of_a_pair(&state, &session, &text) =>
+                        {
+                            // A head is no request: a refusal of it would be
+                            // read as the answer to whatever the client asked
+                            // last. Charged, and dropped unanswered.
+                            if Envelope::parse(&text)
+                                .is_ok_and(|env| matches!(env.frame, Frame::Head { .. }))
+                            {
+                                continue;
+                            }
                             let outcome = crate::auth::GateOutcome::RateLimited;
                             let (status, code, message) = state.auth.disclosure.disclose(&outcome);
                             let wait = (code == "RATE_LIMITED")
@@ -655,6 +669,11 @@ struct ConnState {
     /// Whether the hello asked for channel tiers (JEP-0014 rule 5): a client
     /// that did not may read a `public` channel but not post to it.
     tiers: bool,
+    /// Whether the welcome granted head gossip (JEP-0002 rule 10): only
+    /// then does this connection take `head` frames.
+    heads: bool,
+    /// The connection's allowance of heads ([`crate::v0_0_2_heads::CLIENT_HEADS`]).
+    head_allowance: crate::v0_0_2_heads::ClientAllowance,
     /// The block kinds the hello says its client implements (JEP-0002 rule
     /// 1). A client is not sent a channel past the first block of a critical
     /// kind added after `v0.2.0` that it does not list ([`reader_gate`]).
@@ -662,6 +681,23 @@ struct ConnState {
     /// The subscription held now reached a block its client cannot read
     /// ([`reader_gate`]): nothing more of the channel is sent on it.
     gated: bool,
+}
+
+/// Whether `text` is a peer's `channel-head` frame carrying the other record
+/// of a fork whose first the heads service just took from that peer
+/// ([`crate::v0_0_2_heads::Heads::pairs_with`]).
+fn second_of_a_pair(state: &AppState, session: &ConnState, text: &str) -> bool {
+    let (Some(peer), Some(heads)) = (&session.peer, state.heads.get()) else {
+        return false;
+    };
+    let Ok(env) = Envelope::parse(text) else {
+        return false;
+    };
+    matches!(
+        &env.frame,
+        Frame::Peer { kind, body }
+            if kind == crate::v0_0_2_heads::HEAD_FRAME && heads.pairs_with(peer, body)
+    )
 }
 
 /// Where a client implementing `block_kinds` stops reading `channel_id`
@@ -738,11 +774,30 @@ fn authorize_subscribe(
     .map_err(SubscribeRefusal::Gate)
 }
 
+/// Whether `who` may still read the channel `channel_id`, checked against its
+/// row as it is now, archived or not: for what goes straight to the socket
+/// rather than through fanout's per-delivery check. A channel with no row
+/// here yet is read as at subscribe; one the store cannot answer for is not.
+fn still_reads(state: &AppState, who: &SubscriberIdentity, channel_id: &str) -> bool {
+    let SubscriberIdentity::Did(did) = who else {
+        return true;
+    };
+    match state
+        .ingest_ctx
+        .store
+        .get_channel_by_id_including_archived(channel_id)
+    {
+        Ok(Some(channel)) => authorize_subscribe(state, &channel, did).is_ok(),
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
 // ---- Per-frame dispatch ----------------------------------------------------
 
 /// The error code for a `head` frame on a connection whose welcome did not
 /// grant `heads`.
-pub(crate) const HEADS_NOT_NEGOTIATED: &str = "HEADS_NOT_NEGOTIATED";
+pub(crate) use jig_pipeline::heads::HEADS_NOT_NEGOTIATED;
 
 async fn handle_client_frame(
     text: &str,
@@ -853,8 +908,11 @@ async fn handle_client_frame(
             Ok(()) => {
                 session.peer = jig_core::did::Did::from_did_jig_string(&awaiting.peer_did).ok();
                 if let Some(peer) = session.peer.clone() {
-                    let (sender, rx) =
-                        crate::v0_0_2_peer::PeerSender::with_tiers(peer, session.tiers);
+                    let (sender, rx) = crate::v0_0_2_peer::PeerSender::with_features(
+                        peer,
+                        session.tiers,
+                        session.heads,
+                    );
                     session.peer_registration = Some(state.peers.register(sender.clone()));
                     session.peer_sender = Some(sender);
                     session.peer_rx = Some(rx);
@@ -1137,7 +1195,7 @@ async fn handle_client_frame(
             let id = state
                 .ingest_ctx
                 .fanout
-                .subscribe_local(sub_scope, who, sub_tx.clone())
+                .subscribe_local(sub_scope, who.clone(), sub_tx.clone())
                 .await;
             session.sub_id = Some(id);
             session.gated = false;
@@ -1171,6 +1229,43 @@ async fn handle_client_frame(
                 }
             }
             tracing::debug!(conn_id, sub_id = id, "ws subscription registered");
+            // What this server's heads show of the channel, to a client that
+            // takes them (JEP-0002 rule 10): a fork it holds the proof of,
+            // or a head past what it serves. Signed by the sequencer, so the
+            // client checks them itself. They go straight to the socket, not
+            // through fanout's per-delivery check, so the read check runs
+            // again here: a membership removed since the one above is not
+            // read past.
+            #[cfg(test)]
+            tests::AFTER_REGISTER.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook(state);
+                }
+            });
+            if session.heads {
+                for record_b64 in
+                    crate::v0_0_2_heads::for_subscriber(&state.ingest_ctx.store, &sub_key)
+                {
+                    // Before each: a send can wait on the socket, and a
+                    // membership can go while it does.
+                    if !still_reads(state, &who, &sub_key) {
+                        break;
+                    }
+                    let frame = Envelope::new(Frame::Head {
+                        channel_id: sub_key.clone(),
+                        record_b64,
+                    });
+                    if let Ok(json) = serde_json::to_string(&frame) {
+                        let _ = socket.send(Message::Text(json.into())).await;
+                    }
+                    #[cfg(test)]
+                    tests::AFTER_HEAD_SENT.with(|hook| {
+                        if let Some(hook) = hook.borrow_mut().take() {
+                            hook(state);
+                        }
+                    });
+                }
+            }
             Ok(())
         }
 
@@ -1317,8 +1412,35 @@ async fn handle_client_frame(
 
         // ------------------------------------------------------------------ Head
         // Head gossip (JEP-0002 rule 10), on a connection whose welcome
-        // granted it. This server grants it to none yet, so every `head` is
-        // answered with an ordinary error and the connection stays up, as it
+        // granted it. Over the connection's limit, a refusal that says when
+        // to send again; otherwise nothing is said back, whatever the head
+        // showed, so it is no way to ask which channels this server holds.
+        Frame::Head {
+            channel_id,
+            record_b64,
+        } if session.heads && state.heads.get().is_some() => {
+            use base64::Engine as _;
+            let heads = state.heads.get().expect("checked above");
+            let Ok(envelope) = base64::engine::general_purpose::STANDARD.decode(&record_b64) else {
+                return Ok(());
+            };
+            if let crate::v0_0_2_heads::Taken::RateLimited(wait) =
+                heads.take_from_client(&mut session.head_allowance, &channel_id, &envelope)
+            {
+                let ms = crate::v0_0_2_ingest_error::millis(wait);
+                let _ = send_error_after(
+                    socket,
+                    Some(429),
+                    jig_pipeline::heads::HEADS_RATE_LIMITED,
+                    None,
+                    &format!("head frames past this connection's limit; try again in {ms} ms"),
+                    Some(ms),
+                )
+                .await;
+            }
+            Ok(())
+        }
+        // Elsewhere, an ordinary error, and the connection stays up, as it
         // does for a frame a server predating heads cannot parse.
         Frame::Head { .. } => {
             let _ = send_error(
@@ -1370,9 +1492,9 @@ pub(crate) fn handshake_capabilities(state: &AppState) -> jig_pipeline::handshak
         // The request-proof versions this server accepts; `negotiate` signs
         // those the hello listed.
         request_auth: vec![jig_core::request_auth::VERSION.to_string()],
-        // Not yet: this server neither checks nor forwards `head` frames, so
-        // it grants none.
-        heads: false,
+        // Once head gossip is running here ([`crate::v0_0_2_contract`]);
+        // `negotiate` signs it only into a welcome whose hello asked.
+        heads: state.heads.get().is_some(),
     }
 }
 
@@ -1432,6 +1554,7 @@ async fn complete_hello(
     };
     match jig_pipeline::handshake::negotiate(&hello, &offer) {
         Ok(statement) => {
+            let heads = statement.capabilities.heads;
             let welcome = jig_pipeline::handshake::seal(&state.ingest_ctx.server_key, statement);
             let json = serde_json::to_string(&welcome).map_err(|err| err.to_string())?;
             socket
@@ -1440,6 +1563,7 @@ async fn complete_hello(
                 .map_err(|err| err.to_string())?;
             session.handshaken = true;
             session.tiers = hello.capabilities.tiers;
+            session.heads = heads;
             session.block_kinds = hello.capabilities.block_kinds.clone();
             if let Some(peer_did) = hello.peer_did {
                 session.awaiting_peer = Some(AwaitingPeer {
@@ -1550,10 +1674,13 @@ fn channel_label(state: &AppState, manifest_bytes: &[u8]) -> Option<String> {
 pub const RESTRICTED_LABEL: &str = "(restricted)";
 
 /// Invariant: every Error answers exactly one client frame (Subscribe or
-/// Submit), and names it by `ref_cid` where it can. The client matches
-/// an unnamed Error to the oldest request still open, so a server-initiated
-/// Error would be taken as that request's answer. None exists today; adding
-/// one needs a code the client (`jig_client::connection::answer`) skips.
+/// Submit), and names it by `ref_cid` where it can, except the answers to a
+/// `head` frame, which is not a request: `HEADS_RATE_LIMITED` and
+/// `HEADS_NOT_NEGOTIATED` ([`jig_pipeline::heads`]). The client matches an
+/// unnamed Error to the oldest request still open, so any other Error that
+/// answers no request would be taken as that request's answer; adding one
+/// needs a code the client's reader handles before
+/// `jig_client::connection::answer`, as it does those two.
 async fn send_error(
     socket: &mut WebSocket,
     status: Option<u16>,
@@ -1608,6 +1735,223 @@ mod tests {
     use tempfile::tempdir;
     use tokio::net::TcpListener;
     use tokio_tungstenite::{connect_async, tungstenite::Message as TMessage};
+
+    /// The read check for heads sent on subscribe holds an archived channel
+    /// to its row, as the subscribe check does: archived, a restricted
+    /// channel has no members, so a member reads it no more than a stranger
+    /// does. A channel with no row here yet is read.
+    #[test]
+    fn an_archived_channels_heads_go_only_to_who_still_reads_it() {
+        use jig_pipeline::persist::{ChannelTiering, StoredChannel, StoredMembership};
+        let state = AppState::for_test().unwrap();
+        let store = &state.ingest_ctx.store;
+        let id = jig_pipeline::ingest_record::label_cid("#private");
+        store
+            .upsert_channel(&StoredChannel {
+                id: id.clone(),
+                slug: "#private".to_string(),
+                visibility: "restricted".to_string(),
+                created_at: 0,
+                owner_did: "did:jig:zOwner".to_string(),
+                suite: "none".to_string(),
+                sequencer_did: String::new(),
+                co_owners: Vec::new(),
+                tiering: ChannelTiering::legacy("#private", "restricted", "none"),
+            })
+            .unwrap();
+        store
+            .upsert_membership(&StoredMembership {
+                channel_id: id.clone(),
+                member_did: "did:jig:zMember".to_string(),
+                role: "member".to_string(),
+                joined_at: 0,
+                source_block_cid: "bafyAdd".to_string(),
+            })
+            .unwrap();
+        let did = |d: &str| SubscriberIdentity::Did(d.to_string());
+        assert!(still_reads(&state, &did("did:jig:zMember"), &id));
+        assert!(!still_reads(&state, &did("did:jig:zStranger"), &id));
+
+        assert!(store.archive_channel_by_id(&id, 1).unwrap());
+        for who in ["did:jig:zMember", "did:jig:zStranger"] {
+            assert!(!still_reads(&state, &did(who), &id), "{who}");
+        }
+        assert!(still_reads(
+            &state,
+            &did("did:jig:zMember"),
+            &jig_pipeline::ingest_record::label_cid("#elsewhere")
+        ));
+    }
+
+    type Hook = Box<dyn FnOnce(&AppState)>;
+
+    thread_local! {
+        /// Run once, after a subscription is registered and before the heads
+        /// for it are read: what changes there is what the recheck sees.
+        pub(super) static AFTER_REGISTER: std::cell::RefCell<Option<Hook>> =
+            const { std::cell::RefCell::new(None) };
+        /// Run once, after the first head sent on subscribe.
+        pub(super) static AFTER_HEAD_SENT: std::cell::RefCell<Option<Hook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// A restricted channel sequenced by another key, with `member` in it
+    /// and a head past what this server serves kept for it, on a server that
+    /// takes heads; with `fork`, a second head at that `seq` too, so the
+    /// channel's evidence holds a fork. Its id.
+    fn channel_with_heads(state: &AppState, member: &jig_client::Identity, fork: bool) -> String {
+        use jig_pipeline::persist::{ChannelTiering, StoredChannel, StoredMembership};
+        assert!(
+            state
+                .heads
+                .set(Arc::new(crate::v0_0_2_heads::Heads::new(
+                    state.ingest_ctx.clone(),
+                    Arc::new(state.config.federation.clone()),
+                    state.peers.clone(),
+                )))
+                .is_ok()
+        );
+        let store = &state.ingest_ctx.store;
+        let sequencer = jig_core::crypto::ed25519::generate_signing_key();
+        let id = jig_pipeline::ingest_record::label_cid("#private");
+        store
+            .upsert_channel(&StoredChannel {
+                id: id.clone(),
+                slug: "#private".to_string(),
+                visibility: "restricted".to_string(),
+                created_at: 0,
+                owner_did: "did:jig:zOwner".to_string(),
+                suite: "none".to_string(),
+                sequencer_did: jig_core::Did::from_ed25519_pubkey(
+                    sequencer.verifying_key().as_bytes(),
+                )
+                .to_did_jig_string(),
+                co_owners: Vec::new(),
+                tiering: ChannelTiering::legacy("#private", "restricted", "none"),
+            })
+            .unwrap();
+        let head = |block: &str| {
+            jig_pipeline::ingest_record::RecordSigner {
+                channel_id: id.clone(),
+                key: &sequencer,
+                ingest_wall_ms: 1_000,
+                ingest_logical: 0,
+            }
+            .sign(
+                3,
+                &jig_pipeline::ingest_record::label_cid(block),
+                jig_pipeline::ingest_record::GENESIS_PREV,
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            store
+                .check_head(&id, &head("bafyHead").cose_bytes().unwrap())
+                .unwrap(),
+            jig_pipeline::heads::HeadCheck::Ahead { .. }
+        ));
+        if fork {
+            assert!(matches!(
+                store
+                    .check_head(&id, &head("bafyOther").cose_bytes().unwrap())
+                    .unwrap(),
+                jig_pipeline::heads::HeadCheck::Fork { .. }
+            ));
+        }
+        store
+            .upsert_membership(&StoredMembership {
+                channel_id: id.clone(),
+                member_did: member.did_string(),
+                role: "member".to_string(),
+                joined_at: 0,
+                source_block_cid: "bafyAdd".to_string(),
+            })
+            .unwrap();
+        id
+    }
+
+    /// Subscribe `member` to `id` on a fresh connection; the heads sent for
+    /// it, counted up to the answer to a frame sent after the subscribe.
+    async fn heads_on_subscribe(
+        state: &AppState,
+        url: &str,
+        member: &jig_client::Identity,
+        id: &str,
+    ) -> usize {
+        let mut ws = established(url).await;
+        let sub = signed_subscribe_frame(
+            member,
+            &audience(state),
+            Scope::ChannelId {
+                channel_id: id.to_string(),
+            },
+        );
+        ws.send(TMessage::Text(serde_json::to_string(&sub).unwrap().into()))
+            .await
+            .unwrap();
+        ws.send(TMessage::Text("{not json".into())).await.unwrap();
+        let mut heads = 0;
+        loop {
+            match next_frame(&mut ws).await.frame {
+                Frame::Head { channel_id, .. } => {
+                    assert_eq!(channel_id, id);
+                    heads += 1;
+                }
+                Frame::Error { code, .. } if code == "BAD_JSON" => return heads,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    /// Removed between the sends of a fork's records: the rest of them are
+    /// not sent.
+    #[tokio::test]
+    async fn heads_on_subscribe_stop_at_a_member_removed_between_them() {
+        let (state, url) = start_test_server().await;
+        let member = test_identity();
+        let id = channel_with_heads(&state, &member, true);
+        assert!(heads_on_subscribe(&state, &url, &member, &id).await >= 2);
+
+        let (channel, did) = (id.clone(), member.did_string());
+        AFTER_HEAD_SENT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |state: &AppState| {
+                state
+                    .ingest_ctx
+                    .store
+                    .remove_membership_by_id(&channel, &did)
+                    .unwrap();
+            }));
+        });
+        assert_eq!(heads_on_subscribe(&state, &url, &member, &id).await, 1);
+    }
+
+    /// Heads go out on subscribe to who reads the channel, and not to a
+    /// member removed after the subscribe check and before they are sent.
+    #[tokio::test]
+    async fn heads_on_subscribe_skip_a_member_removed_while_it_registers() {
+        let (state, url) = start_test_server().await;
+        let member = test_identity();
+        let member_did = member.did_string();
+        let id = channel_with_heads(&state, &member, false);
+
+        // `removed`: the membership goes between the two checks.
+        for removed in [false, true] {
+            if removed {
+                let (id, did) = (id.clone(), member_did.clone());
+                AFTER_REGISTER.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move |state: &AppState| {
+                        state
+                            .ingest_ctx
+                            .store
+                            .remove_membership_by_id(&id, &did)
+                            .unwrap();
+                    }));
+                });
+            }
+            let heads = heads_on_subscribe(&state, &url, &member, &id).await;
+            assert_eq!(heads, usize::from(!removed), "removed: {removed}");
+        }
+    }
 
     /// Spin up the WSS handler on an ephemeral port and return the ws:// URL.
     async fn start_test_server() -> (Arc<AppState>, String) {
@@ -2647,6 +2991,124 @@ mod tests {
         assert_eq!(until_refused(&mut ws).await, 3, "and never past the burst");
     }
 
+    /// A head past its address's rate is charged and dropped unanswered: a
+    /// refusal of it would be read as a pending submit's answer.
+    #[tokio::test]
+    async fn a_head_past_the_address_rate_is_dropped_unanswered() {
+        let mut config = jig_config::v0_0_2_server::JigServerConfig::default();
+        config.auth.rate_limit.per_ip_burst = 2;
+        config.auth.rate_limit.per_ip_per_second = 1;
+        let state = Arc::new(AppState::for_test_with_config(config).unwrap());
+        let clock = crate::auth::rate::ManualClock::new();
+        state.auth.set_rate_clock(&clock);
+        let app = Router::new()
+            .route("/api/v1/ws", get(ws_handler))
+            .with_state(state)
+            .into_make_service_with_connect_info::<SocketAddr>();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/api/v1/ws", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut ws = established(&url).await;
+        // The hello took one token; this takes the other.
+        ws.send(TMessage::Text("not valid json".into()))
+            .await
+            .unwrap();
+        match next_frame(&mut ws).await.frame {
+            Frame::Error { code, .. } => assert_eq!(code, "BAD_JSON"),
+            other => panic!("expected BAD_JSON, got {other:?}"),
+        }
+        let head = Envelope::new(Frame::Head {
+            channel_id: jig_pipeline::ingest_record::label_cid("Create"),
+            record_b64: String::new(),
+        });
+        ws.send(TMessage::Text(serde_json::to_string(&head).unwrap().into()))
+            .await
+            .unwrap();
+        // Past the rate, a frame that is not a head is still refused...
+        ws.send(TMessage::Text("not valid json".into()))
+            .await
+            .unwrap();
+        match next_frame(&mut ws).await.frame {
+            Frame::Error { code, .. } => assert_eq!(code, "RATE_LIMITED"),
+            other => panic!("expected RATE_LIMITED, got {other:?}"),
+        }
+        // ...and after a refill, the next answer is to the next frame: the
+        // head was answered with nothing.
+        clock.advance(Duration::from_secs(1));
+        ws.send(TMessage::Text("not valid json".into()))
+            .await
+            .unwrap();
+        match next_frame(&mut ws).await.frame {
+            Frame::Error { code, .. } => assert_eq!(code, "BAD_JSON"),
+            other => panic!("expected BAD_JSON, got {other:?}"),
+        }
+    }
+
+    /// A head over the address rate, sent while a submit waits for its answer,
+    /// gets no reply of its own: the submit's answer is the next frame on the
+    /// socket, and nothing for the head follows it that a client could take
+    /// for an answer.
+    #[tokio::test]
+    async fn a_head_past_the_address_rate_leaves_a_pending_submit_its_own_answer() {
+        let mut config = jig_config::v0_0_2_server::JigServerConfig::default();
+        config.auth.rate_limit.per_ip_burst = 2;
+        config.auth.rate_limit.per_ip_per_second = 1;
+        let state = Arc::new(AppState::for_test_with_config(config).unwrap());
+        seed_channel(&state, "#hello");
+        let clock = crate::auth::rate::ManualClock::new();
+        state.auth.set_rate_clock(&clock);
+        let app = Router::new()
+            .route("/api/v1/ws", get(ws_handler))
+            .with_state(state)
+            .into_make_service_with_connect_info::<SocketAddr>();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/api/v1/ws", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut ws = established(&url).await;
+        let id = test_identity();
+        let block = build_text_render(&id, "#hello", "hi", test_hlc(&id));
+        let submit = Envelope::new(Frame::Submit {
+            bundle_b64: base64::engine::general_purpose::STANDARD.encode(block.canonical_bytes()),
+            sig_b64: base64::engine::general_purpose::STANDARD.encode(&block.sender_sig),
+        });
+        let head = Envelope::new(Frame::Head {
+            channel_id: jig_pipeline::ingest_record::label_cid("Create"),
+            record_b64: String::new(),
+        });
+        // The hello took one token and the submit takes the other; the head,
+        // sent before the submit is answered, is over the rate.
+        for frame in [&submit, &head] {
+            ws.send(TMessage::Text(serde_json::to_string(frame).unwrap().into()))
+                .await
+                .unwrap();
+        }
+        match next_frame(&mut ws).await.frame {
+            Frame::Ack { block_cid } => assert_eq!(block_cid, block.cid()),
+            other => panic!("expected the submit's Ack, got {other:?}"),
+        }
+        // The socket is read in order, so this is refused only once the head
+        // has been charged; it answers itself, not the head.
+        ws.send(TMessage::Text("not valid json".into()))
+            .await
+            .unwrap();
+        match next_frame(&mut ws).await.frame {
+            Frame::Error { code, .. } => assert_eq!(code, "RATE_LIMITED"),
+            other => panic!("expected RATE_LIMITED, got {other:?}"),
+        }
+        // After a refill, the next answer is to the next frame: nothing was
+        // sent for the head.
+        clock.advance(Duration::from_secs(1));
+        ws.send(TMessage::Text("not valid json".into()))
+            .await
+            .unwrap();
+        match next_frame(&mut ws).await.frame {
+            Frame::Error { code, .. } => assert_eq!(code, "BAD_JSON"),
+            other => panic!("expected BAD_JSON, got {other:?}"),
+        }
+    }
+
     /// A well-formed frame at a version or suite this server does not speak,
     /// sent before any hello, is refused with a code that says so and then
     /// closed as a protocol violation: never processed, never reported as
@@ -3535,6 +3997,57 @@ mod tests {
             other => panic!("expected UNSUPPORTED_VERSION, got {other:?}"),
         }
         assert_eq!(close_code(&mut ws).await, Some(close::PROTOCOL_VIOLATION));
+    }
+
+    /// On a connection whose welcome granted `heads`, a head is taken and
+    /// nothing is said back; past the connection's allowance,
+    /// `HEADS_RATE_LIMITED` with when to send again, whether or not the
+    /// channel is held here. The allowance's refill is checked on its own
+    /// clock in `v0_0_2_heads`.
+    #[tokio::test]
+    async fn heads_past_a_connections_allowance_are_refused_with_a_wait() {
+        let (state, url) = start_test_server().await;
+        assert!(
+            state
+                .heads
+                .set(Arc::new(crate::v0_0_2_heads::Heads::new(
+                    state.ingest_ctx.clone(),
+                    Arc::new(state.config.federation.clone()),
+                    state.peers.clone(),
+                )))
+                .is_ok()
+        );
+        let (mut ws, _) = connect_async(&url).await.unwrap();
+        handshake(&mut ws).await;
+        let head = Envelope::new(Frame::Head {
+            channel_id: jig_pipeline::ingest_record::label_cid("not here"),
+            record_b64: "AAAA".into(),
+        });
+        let text = serde_json::to_string(&head).unwrap();
+        for _ in 0..crate::v0_0_2_heads::CLIENT_HEADS.burst {
+            ws.send(TMessage::Text(text.clone().into())).await.unwrap();
+        }
+        // The burst is taken silently: the first answer is the one to a
+        // frame sent after it.
+        ws.send(TMessage::Text("{not json".into())).await.unwrap();
+        match next_frame(&mut ws).await.frame {
+            Frame::Error { code, .. } => assert_eq!(code, "BAD_JSON"),
+            other => panic!("expected BAD_JSON, got {other:?}"),
+        }
+        ws.send(TMessage::Text(text.into())).await.unwrap();
+        match next_frame(&mut ws).await.frame {
+            Frame::Error {
+                code,
+                status,
+                retry_after_ms,
+                ..
+            } => {
+                assert_eq!(code, jig_pipeline::heads::HEADS_RATE_LIMITED);
+                assert_eq!(status, Some(429));
+                assert!(retry_after_ms.is_some_and(|ms| ms > 0));
+            }
+            other => panic!("expected HEADS_RATE_LIMITED, got {other:?}"),
+        }
     }
 
     /// A `head` frame on a connection whose welcome did not grant `heads` is
