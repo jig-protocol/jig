@@ -82,6 +82,10 @@ Every conversation is a channel. An encrypted channel is one MLS group.
   order: (`domain`, `jig-dm-v2`), (`a`, A), (`b`, B). Each part is hashed as its label's
   UTF-8 bytes, then the value's length in bytes as an 8-byte little-endian integer, then
   the value's UTF-8 bytes.
+- An email-bridge mail thread's slug is derived the same way, under its own prefix and
+  domain: `#email/` followed by all 64 lowercase hex digits of the BLAKE3-256 hash of
+  (`domain`, `jig-email-thread-v2`), (`a`, A), (`b`, B). The `#email/` prefix is reserved
+  for the bridge.
 - The `#dm/` prefix is reserved for DMs. A server MUST refuse to create any `#dm/` channel
   unless the creation block names a `dm_peer`, the creator and that `dm_peer` derive its
   slug, and it is locked and `mls`. A client MUST NOT treat a channel as a DM with a peer

@@ -7,21 +7,24 @@
 //! reserved for encrypted direct messages between the two DIDs that derive
 //! the slug, and the server refuses any other `#dm/` create.
 
-use sha2::{Digest, Sha256};
+use jig_core::crypto::hash_labeled_parts;
 
 /// The prefix of every mail-thread channel the bridge opens.
 pub const THREAD_PREFIX: &str = "#email/";
 
-/// Deterministic mail-thread channel slug for a DID pair (order-independent).
+/// Deterministic mail-thread channel slug for a DID pair (order-independent):
+/// `#email/` plus the 64 hex digits of a domain-separated 256-bit hash of the
+/// sorted pair, the same shape as a DM slug ([`jig_core::dm::dm_slug`]) under
+/// its own domain.
 pub fn thread_slug(did_a: &str, did_b: &str) -> String {
     let mut pair = [did_a, did_b];
     pair.sort_unstable();
-    let mut h = Sha256::new();
-    h.update(pair[0].as_bytes());
-    h.update(b"|");
-    h.update(pair[1].as_bytes());
-    let digest = h.finalize();
-    format!("{THREAD_PREFIX}{}", hex::encode(digest))
+    let digest = hash_labeled_parts(&[
+        ("domain", b"jig-email-thread-v2".as_slice()),
+        ("a", pair[0].as_bytes()),
+        ("b", pair[1].as_bytes()),
+    ]);
+    format!("{THREAD_PREFIX}{}", digest.to_hex())
 }
 
 use jig_bridge_core::{SubmitDenied, SubmitHandle};
@@ -134,13 +137,15 @@ mod tests {
         assert_eq!(THREAD_PREFIX, jig_core::slug::EMAIL_PREFIX);
     }
 
-    /// A pinned vector: the full SHA-256 digest of the sorted pair.
+    /// A pinned vector, so a change to the derivation fails here and not only
+    /// against a peer. `hash_labeled_parts` itself is pinned against raw BLAKE3
+    /// in `jig_core::dm`.
     #[test]
     fn a_pinned_thread_slug() {
         let slug = thread_slug("did:jig:zB", "did:jig:zA");
         assert_eq!(
             slug,
-            "#email/0c16714c1f311aee7baeb62f4db6874f470424c7b10fd6c8d2df219b7bb193a8"
+            "#email/efa7b7dcd02a671f81ac532ce056cf45748ac52207bc008175df60aa7ef01753"
         );
         assert_eq!(
             slug.len(),
