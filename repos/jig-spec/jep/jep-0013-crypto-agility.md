@@ -251,8 +251,9 @@ the holder has already rotated away from, possibly because it was stolen. So:
    can obtain falls under item 5.
 5. **Residual risk.** A verifier that can reach no witnessed source can only check a
    delegation against the newest root state it already holds. If that state is stale, it
-   can accept a delegation from a superseded root. Such a verifier SHOULD treat the result
-   as provisional, show it as such, and re-verify once it can refresh. A provisional
+   can accept a delegation from a superseded root. Such a verifier MUST treat the result
+   as provisional, MUST show it as such, and re-verifies once it can refresh. This applies
+   whenever item 4 cannot be met, not only when no witnessed source is reachable. A provisional
    delegation is good for display only: it MUST NOT authorise a change of state.
 
 **The kill rule.** If no SLH-DSA implementation has passed the gate in section 6 when 0.3
