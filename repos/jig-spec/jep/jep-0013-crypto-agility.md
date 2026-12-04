@@ -6,7 +6,7 @@ type = "Standards Track"
 category = "Security"
 authors = ["DJ <dev@jig.onl>"]
 created = "2026-10-25"
-requires = ["0001", "0002", "0004", "0005", "0008", "0012"]
+requires = ["0001", "0002", "0004", "0005", "0008", "0009", "0012"]
 replaces = []
 superseded_by = []
 discussions_to = "https://github.com/jig-protocol/jig/issues"
@@ -50,7 +50,7 @@ cryptanalytic result, and it is deliberately more conservative than the public r
 - **Filippo Valsorda,
   ["What to Make of the NSA Advisory"](https://words.filippo.io/nsa-advisory/)**, reads the
   advisory as pointing at 256-bit elliptic curves as a class, P-256 and the Curve25519 family
-  included. He also notes that traffic protected by them may be exposed sooner than planned.
+  included.
 
 jig does not wait to learn which reading is right. A protocol whose identities are keys
 cannot repair a broken identity key after the fact, so the cost of being early is a flag day
@@ -127,7 +127,11 @@ Rules:
 3. **A role is enforced.** A root key signs only delegations and root rotations. An
    operational key signs everything else and never a delegation.
 4. **Strict verification.** Every verification is the algorithm's strict form, including
-   the FIPS 204 bound checks on the hint and on the norm of the signature.
+   the FIPS 204 bound checks on the hint and on the norm of the signature. A signature has
+   exactly one valid encoding: hint indices are strictly increasing, with no duplicates.
+   CVE-2026-24850 (section 6) is the concrete case: a release candidate of the `ml-dsa`
+   crate accepted duplicate hint indices, so one signature had more than one valid
+   encoding.
 5. **Context strings.** ML-DSA and SLH-DSA signatures use the FIPS 204 / FIPS 205 pure
    form with an empty context. Domain separation comes from jig's domain strings inside the
    signed payload, as it does today.
@@ -181,8 +185,17 @@ A delegation is about 32.5 KB with an SLH-DSA root: a 29,792-byte signature, a 2
 key, and fields. It is fetched once per operational key, not once per object.
 
 **Revocation.** A new delegation that lists an old operational key's hash revokes it.
-Objects signed by a revoked key after the revoking delegation's issue time are refused.
-Objects signed before it stay valid.
+Revocation cannot rest on a time the signer chose, because whoever stole the key can date a
+forgery before the revocation. So validity is anchored to evidence the signer does not
+control:
+
+- An object signed by a revoked key stays valid only if a server proves it existed before
+  the revocation: a server receipt or an `ingest` record for the object, signed by that
+  server, whose position in the server's log precedes the revoking delegation's first
+  appearance in the logs of section 2.3.
+- Every other object signed by a revoked key is refused, whatever time it claims.
+- An object that was accepted before the revocation and has no such evidence is refused
+  when it is next verified. A holder who revokes a key accepts that cost.
 
 ### 2.3 Root rotation and the kill rule
 
@@ -198,6 +211,28 @@ used. The root's sequence number counts rotations, and every delegation names th
 number of the root that signed it. A rotation may change the algorithm, which is how a root
 moves off ML-DSA-87 under the kill rule, or off a broken SLH-DSA parameter set.
 
+**Root freshness.** Pre-rotation protects the future, not a verifier's stale view of the
+present. A verifier that has not seen rotation N would accept delegations signed by a root
+the holder has already rotated away from, possibly because it was stolen. So:
+
+1. **Rotations and delegations are logged.** Each identity's root rotations and delegations
+   form an append-only log, ordered by sequence number. The identity's home server serves it
+   at a well-known path keyed by DID. Servers and nameservers also enter rotations and
+   delegations they see in their transparency logs (JEP-0009), so the current sequence can
+   be learned from witnesses as well as from the home server.
+2. **Sequence numbers only go up.** Once a verifier has seen rotation N, it refuses every
+   delegation that names a root sequence below N, and every rotation that does not extend
+   the chain it holds.
+3. **Refresh before first use.** Before a verifier accepts a delegation it has not seen
+   before, it refreshes the identity's root state from the home server's log or a
+   transparency log. A delegation whose root sequence is below the refreshed one is
+   refused.
+4. **Residual risk.** A verifier that can reach none of these sources can only check a
+   delegation against the newest root state it already holds. If that state is stale, it
+   can accept a delegation from a superseded root. Such a verifier SHOULD treat the result
+   as provisional, show it as such, and re-verify once it can refresh. A provisional
+   delegation is good for display only: it MUST NOT authorise a change of state.
+
 **The kill rule.** If no SLH-DSA implementation has passed the gate in section 6 when 0.3
 is cut, the root algorithm is `ml-dsa-87`, and the DID's `alg` says so. The DID form,
 delegations and rotations are unchanged. A later rotation can move the root to SLH-DSA once
@@ -212,8 +247,8 @@ note says so.
 - SHA2 rather than SHAKE, so the root shares neither its assumption nor its hash function
   with ML-DSA, which is built on SHAKE.
 
-**The case for a separate root, and its cost.** DJ asked for this part to be argued, not
-assumed. In favour:
+**The case for a separate root, and its cost.** This section argues the case and its
+cost. In favour:
 - The DID outlives its operational keys. A lost device or a leaked key is revoked and
   replaced without a new identity, without a key link, and without every contact re-pinning.
 - A lattice break leaves identities intact. Holders sign new delegations to whatever
@@ -316,6 +351,8 @@ in ways that depend on what sits in front of a server.
   the BLAKE3-256 of the original body.
 - A request that had no body (an authenticated read) is sent as a `POST` to the same path,
   with an empty original body.
+- This costs about 4.7 KB per request and turns authenticated reads into `POST`s. An
+  alternative is an open question (below).
 - The server verifies the proof before it parses the original body, and applies its size
   cap to the whole envelope first.
 
@@ -400,7 +437,8 @@ impersonator, who can complete a post-quantum key exchange with the client as we
 real server can. That is stopped only by authenticating the server, and in 0.2 that rests on
 two classical signatures:
 
-- the server's TLS certificate is self-signed, with a P-256 key;
+- the server's TLS certificate, which is classical whether it is self-signed or from the
+  WebPKI; a jig server's is self-signed, with a P-256 key;
 - the server's ed25519 DID signs a binding to that certificate (`jig-tls-binding-v1`),
   published at `/.well-known/jig`.
 
@@ -418,8 +456,9 @@ certificate for nothing:
    COSE_Sign1 by its ML-DSA-87 operational key whose payload is the exporter value, the
    server's DID and the delegation's hash (`jig-kid`). The server's delegation travels with
    it the first time.
-3. **Client check, first.** The client's first request on a connection fetches that proof
-   and carries no credentials, request proof or content. The client verifies the
+3. **Client check, first.** The client sends nothing (no request proof, no body) until
+   `jig-tls-binding-v2` has verified on that connection. Its first request on a connection
+   fetches that proof and carries no credentials, request proof or content. The client verifies the
    delegation against the DID it expects, and the signature over its own exporter value. It
    sends nothing else on that connection until the check passes, and on failure it closes
    the connection.
@@ -506,7 +545,13 @@ substitution), OP-02 (false handshake answers), ID-04 (keys at rest).
 - **Algorithm confusion.** No verifier tries an algorithm because an object names it
   (section 1, rule 1), and roles are enforced (rule 3).
 - **Root compromise.** A stolen root key can sign delegations until the holder rotates.
-  Pre-rotation stops it from rotating the identity away from the holder. A holder who loses
+  Pre-rotation stops it from rotating the identity away from the holder. After the rotation,
+  verifiers refuse its delegations once they have seen the rotation, which the logs and the
+  refresh rule in section 2.3 make prompt. A verifier that cannot refresh is the residual
+  risk named there.
+- **Backdated forgeries.** A stolen operational key can sign objects dated before its
+  revocation. They are refused unless a server proves they existed before the revocation
+  (section 2.2). A holder who loses
   both the current and the committed next root key has lost the identity.
 - **Delegation availability.** A reader that cannot fetch a delegation cannot verify the
   objects that name it, and refuses them. That is why servers store each delegation
@@ -520,6 +565,17 @@ substitution), OP-02 (false handshake answers), ID-04 (keys at rest).
   sealed separately from operational keys, so that it can be kept offline. The next root key
   MUST be stored apart from the current one, or pre-rotation protects nothing.
 - **Metadata.** The DID carries the root algorithm in the clear. That is accepted.
+
+# Open Questions
+
+1. **Per-session request authentication (for DJ).** Section 3.3 signs every request, at
+   about 4.7 KB each, and makes authenticated reads `POST`s. The alternative is one
+   body-signed `jig-request-auth-v3` proof that establishes a session bound to the
+   connection's TLS exporter (section 5.3). Later requests on that connection would carry a
+   short symmetric MAC token in a header, keyed from the session. That makes the cost per
+   session instead of per request and keeps `GET`. It costs session state on the server, a
+   MAC key to derive and expire, and a rule for what a token may authorise without a fresh
+   signature.
 
 # Backwards Compatibility
 
@@ -548,7 +604,9 @@ The transport work is on `feat/pq-transport`.
 Added with the implementation, under `jep/vectors/0013/`:
 - `k` DIDs for an SLH-DSA root and, for the kill rule, an ML-DSA-87 root;
 - delegations, revocations and root rotations, including a rotation whose key does not
-  match its commitment, which MUST be refused;
+  match its commitment, a delegation naming a root sequence below one already seen, and an
+  object signed by a revoked key with no earlier server evidence, all of which MUST be
+  refused;
 - COSE objects signed by an operational key, including a mismatched `alg`, a root key used
   as an operational key, and a revoked key, all of which MUST be refused;
 - `z` DIDs and ed25519-signed objects, which MUST be refused;
