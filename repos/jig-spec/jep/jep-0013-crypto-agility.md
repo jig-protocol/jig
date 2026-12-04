@@ -471,9 +471,9 @@ exchange that includes ML-KEM.
 - A jig client MUST negotiate ML-KEM and fail closed if it cannot: no fallback to a
   classical group, and no retry without it.
 - A jig endpoint MAY complete a classical handshake. On such a connection it MUST refuse
-  every request except: its health route, its public well-known documents, its
-  unauthenticated metrics, and a bridge's inbound webhook whose content already crossed
-  classical transport. It refuses with the error code `POST_QUANTUM_REQUIRED`.
+  every request except: its health route, its public documents (its well-known documents
+  and the hash-addressed rulesets it declares), its unauthenticated metrics, and a
+  bridge's inbound webhook whose content already crossed classical transport. It refuses with the error code `POST_QUANTUM_REQUIRED`.
 - A request whose key exchange the endpoint cannot see (plaintext, or TLS terminated in
   front of it) counts as classical. The exceptions are a loopback-only plaintext listener
   with no forwarding in front, and an operator's explicit statement that a
