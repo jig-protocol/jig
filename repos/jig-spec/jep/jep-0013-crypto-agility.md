@@ -465,8 +465,21 @@ keeps at least 128 bits of security against a quantum search.
 
 ### 5.2 Key exchange
 
-TLS to a jig endpoint MUST negotiate a key exchange that includes ML-KEM, and a jig client
-MUST fail closed if it does not: no fallback to a classical group, and no retry without it.
+TLS to a jig endpoint carries content-bearing and authenticated requests only over a key
+exchange that includes ML-KEM.
+
+- A jig client MUST negotiate ML-KEM and fail closed if it cannot: no fallback to a
+  classical group, and no retry without it.
+- A jig endpoint MAY complete a classical handshake. On such a connection it MUST refuse
+  every request except: its health route, its public well-known documents, its
+  unauthenticated metrics, and a bridge's inbound webhook whose content already crossed
+  classical transport. It refuses with the error code `POST_QUANTUM_REQUIRED`.
+- A request whose key exchange the endpoint cannot see (plaintext, or TLS terminated in
+  front of it) counts as classical. The exceptions are a loopback-only plaintext listener
+  with no forwarding in front, and an operator's explicit statement that a
+  post-quantum-enforcing terminator is in front, in which case that terminator carries this
+  rule.
+
 The implementation is on `feat/pq-transport`, which covers key exchange only and defers to
 this section for authentication.
 
@@ -579,6 +592,9 @@ substitution), OP-02 (false handshake answers), ID-04 (keys at rest).
 - **Downgrade.** No classical algorithm or suite is registered, so there is nothing to
   downgrade to. The algorithm comes from the DID or the delegation, and the suite from the
   channel's creation block, as before.
+- **Classical connections.** The requests an endpoint serves over a classical handshake
+  (section 5.2) serve no secret and accept no credential, apart from a bridge's inbound
+  webhook, whose content was already classical before it arrived.
 - **Server impersonation.** A post-quantum key exchange does not authenticate the server.
   The per-connection proof over the TLS exporter does (section 5.3), and the client sends
   nothing before checking it.
