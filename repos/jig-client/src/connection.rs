@@ -490,6 +490,15 @@ impl Client {
         // A server's messages are held to what a legitimate one sends
         // (`crate::limits`), not tungstenite's 64 MiB default.
         let ws_config = Some(crate::limits::ws_config());
+        // Over TLS with no config of the caller's, the system's CA roots,
+        // still post-quantum only: tungstenite's own default would take a
+        // classical key exchange.
+        let tls = match tls {
+            None if scheme == "wss" => {
+                Some(std::sync::Arc::new(crate::tls::pq_system_roots_config()))
+            }
+            tls => tls,
+        };
         let (ws, _resp) = match tls {
             Some(config) => {
                 tokio_tungstenite::connect_async_tls_with_config(

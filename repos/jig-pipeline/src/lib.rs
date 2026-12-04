@@ -38,6 +38,7 @@ pub mod receipts;
 pub mod roles;
 pub mod server_manifest;
 pub mod text_input;
+pub mod tls_policy;
 pub mod visibility;
 
 pub use effect::apply_effect;

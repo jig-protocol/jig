@@ -328,7 +328,8 @@ where
             .material(&dir, &tls_names(&cfg.network.bind))
             .map_err(other)?;
         let (rustls_config, leaf) =
-            jig_config::tls::load_rustls_config(&cert, &key).map_err(other)?;
+            jig_config::tls::load_rustls_config(&cert, &key, jig_client::tls::pq_provider())
+                .map_err(other)?;
         app.bind_tls_certificate(leaf.as_ref());
         tracing::info!("nameserver listening on https://{addr}");
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(rustls_config));
@@ -1102,7 +1103,8 @@ mod tests {
         /// A fresh client, trusting over TLS only the certificate the
         /// nameserver's DID vouches for.
         fn client(&self) -> reqwest::Client {
-            let mut client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10));
+            let mut client =
+                jig_client::tls::http_client_builder().timeout(std::time::Duration::from_secs(10));
             if let Some(pinned) = &self.pinned {
                 client = client.use_preconfigured_tls(pinned.as_ref().clone());
             }

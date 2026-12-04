@@ -77,7 +77,7 @@ impl BinarySurface {
 
         Ok(Self {
             addr,
-            client: reqwest::Client::new(),
+            client: jig_client::tls::http_client(),
             _tempdir: tempdir,
             _handle: handle,
         })

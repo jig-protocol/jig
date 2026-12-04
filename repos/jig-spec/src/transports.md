@@ -41,6 +41,26 @@ Before diving into transport-specific details, here are rules that apply to **al
 
 **For implementers:** Configure your TLS library to reject TLS 1.2 and older. Use OpenSSL 1.1.1+ or BoringSSL.
 
+### Post-Quantum Key Exchange Only
+
+**MUST negotiate a post-quantum key exchange** on every TLS connection to or from a jig
+server or nameserver: `X25519MLKEM768` (the hybrid of X25519 and ML-KEM-768), or
+`MLKEM768`. A peer that offers neither fails the handshake. There is no fallback to a
+classical group.
+
+**Why:** a recorded session whose key exchange is classical can be decrypted later by
+whoever breaks that group. The hybrid stays secret while either half holds.
+
+A third-party endpoint that is not a jig server and carries no secret (a suffix's web host
+serving its signed delegation document) MAY fall back to a classical group when it offers
+no other.
+
+**Scope:** this covers the key exchange only. The server's TLS certificate, and the DID
+signature that vouches for it, are not post-quantum.
+
+**Status:** the reference server, nameserver, client and CLI offer and accept only
+`X25519MLKEM768` and `MLKEM768`.
+
 ### Server Certificates
 
 A server MAY serve a certificate no CA issued. It then vouches for it with its DID key, so

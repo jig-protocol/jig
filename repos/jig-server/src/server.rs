@@ -300,7 +300,8 @@ fn load_rustls_config(
     cert_path: &std::path::Path,
     key_path: &std::path::Path,
 ) -> Result<(RustlsServerConfig, CertificateDer<'static>)> {
-    jig_config::tls::load_rustls_config(cert_path, key_path).map_err(ServerError::Config)
+    jig_config::tls::load_rustls_config(cert_path, key_path, jig_client::tls::pq_provider())
+        .map_err(ServerError::Config)
 }
 
 /// Serve `router` over rustls on an already-bound TcpListener. Each accepted
@@ -483,6 +484,81 @@ mod tests {
     use std::time::Duration;
     use tempfile::tempdir;
 
+    /// A TLS handshake over an in-memory pipe between this server's TLS
+    /// config, as it serves it, and a client offering `groups`. The group
+    /// the client negotiated, or why the handshake failed.
+    async fn handshake_with(
+        groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+    ) -> std::result::Result<rustls::NamedGroup, String> {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let dir = tempdir().unwrap();
+        let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+        std::fs::write(&cert, ck.cert.pem()).unwrap();
+        std::fs::write(&key, ck.signing_key.serialize_pem()).unwrap();
+        let (server, _) = load_rustls_config(&cert, &key).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ck.cert.der().clone()).unwrap();
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: groups.to_vec(),
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let served = tokio::spawn(async move { acceptor.accept(far).await.map(|_| ()) });
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let dialed = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(name, near)
+            .await;
+        let served = served.await.unwrap();
+        let tls = dialed.map_err(|e| e.to_string())?;
+        served.map_err(|e| e.to_string())?;
+        Ok(tls
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .expect("a finished handshake has a group")
+            .name())
+    }
+
+    /// A client with post-quantum key exchange gets it: the hybrid first,
+    /// ML-KEM-768 alone when that is all it offers.
+    #[tokio::test]
+    async fn the_server_negotiates_a_post_quantum_group() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        assert_eq!(
+            handshake_with(jig_client::tls::PQ_KX_GROUPS).await,
+            Ok(rustls::NamedGroup::X25519MLKEM768)
+        );
+        // A client that prefers a classical group still gets post-quantum.
+        assert_eq!(
+            handshake_with(&[kx_group::X25519, kx_group::X25519MLKEM768]).await,
+            Ok(rustls::NamedGroup::X25519MLKEM768)
+        );
+        assert_eq!(
+            handshake_with(&[kx_group::MLKEM768]).await,
+            Ok(rustls::NamedGroup::MLKEM768)
+        );
+    }
+
+    /// A client offering only classical groups fails the handshake: there
+    /// is no fallback.
+    #[tokio::test]
+    async fn a_client_offering_only_classical_groups_is_refused() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        for classical in [
+            &[kx_group::X25519][..],
+            &[kx_group::SECP256R1, kx_group::SECP384R1][..],
+        ] {
+            let refused = handshake_with(classical).await;
+            assert!(refused.is_err(), "{refused:?}");
+        }
+    }
+
     #[tokio::test]
     async fn server_initializes() {
         let dir = tempdir().unwrap();
@@ -552,7 +628,7 @@ mod tests {
         // so it talks to our rustls 0.22 server (the default on macOS is
         // native-tls / Security.framework which rejects self-signed certs even
         // when danger_accept_invalid_certs is set at the hyper layer).
-        let client = reqwest::Client::builder()
+        let client = jig_client::tls::http_client_builder()
             .use_rustls_tls()
             .danger_accept_invalid_certs(true)
             .build()
@@ -698,7 +774,7 @@ mod tests {
         let mut seen = Vec::new();
         for _ in 0..2 {
             // A fresh client per request, so each one is its own TLS session.
-            let client = reqwest::Client::builder()
+            let client = jig_client::tls::http_client_builder()
                 .use_rustls_tls()
                 .tls_built_in_root_certs(false)
                 .add_root_certificate(root.clone())
@@ -843,13 +919,11 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ck.cert.der().clone()).unwrap();
         let client_config = Arc::new(
-            rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
+            rustls::ClientConfig::builder_with_provider(jig_client::tls::pq_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
         );
         let connector = tokio_rustls::TlsConnector::from(client_config);
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
@@ -956,13 +1030,12 @@ mod tests {
                     let (server, _) = load_rustls_config(&cert, &key).unwrap();
                     let mut roots = rustls::RootCertStore::empty();
                     roots.add(ck.cert.der().clone()).unwrap();
-                    let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-                        rustls::crypto::ring::default_provider(),
-                    ))
-                    .with_safe_default_protocol_versions()
-                    .unwrap()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth();
+                    let client =
+                        rustls::ClientConfig::builder_with_provider(jig_client::tls::pq_provider())
+                            .with_protocol_versions(&[&rustls::version::TLS13])
+                            .unwrap()
+                            .with_root_certificates(roots)
+                            .with_no_client_auth();
                     (
                         Some((tokio_rustls::TlsConnector::from(Arc::new(client)), dir)),
                         Some(server),

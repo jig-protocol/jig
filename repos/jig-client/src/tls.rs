@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use jig_core::tls_binding::{TlsBinding, cert_hash};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
@@ -124,7 +124,7 @@ pub async fn probe_at(
     let url = format!("{base}{well_known_path}");
     let tls = base.starts_with("https://");
     let verifier = Arc::new(DidBoundVerifier::new(None, true, true));
-    let mut http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15));
+    let mut http = crate::tls::http_client_builder().timeout(std::time::Duration::from_secs(15));
     if tls {
         http = http.use_preconfigured_tls(client_config(verifier.clone()));
     }
@@ -286,7 +286,7 @@ async fn probe_bound_to(
         url: url.clone(),
         reason,
     };
-    let http = reqwest::Client::builder()
+    let http = crate::tls::http_client_builder()
         .timeout(std::time::Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .use_preconfigured_tls(client_config(verifier.clone()))
@@ -382,15 +382,49 @@ fn error_chain(e: &dyn std::error::Error) -> String {
     out
 }
 
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+pub use jig_pipeline::tls_policy::{
+    PQ_KX_GROUPS, fallback_provider, http_client, http_client_builder, install_default_provider,
+    pq_provider,
+};
+
+/// A client config for a host a CA vouches for, by the Mozilla root store
+/// (`webpki-roots`): TLS 1.3, post-quantum key exchange only.
+pub fn pq_ca_config() -> ClientConfig {
+    ca_config(pq_provider())
+}
+
+/// [`pq_ca_config`] under `provider`: [`fallback_provider`] for a
+/// third-party endpoint marked `FALLBACK` where it is used.
+pub fn ca_config(provider: Arc<rustls::crypto::CryptoProvider>) -> ClientConfig {
+    let roots = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("aws-lc-rs supports TLS 1.3")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
+
+/// A client config for a jig server a CA vouches for, by the platform's CA
+/// roots: what a connection with no config of its own takes. TLS 1.3,
+/// post-quantum key exchange only.
+pub fn pq_system_roots_config() -> ClientConfig {
+    let mut roots = RootCertStore::empty();
+    let _ = roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    ClientConfig::builder_with_provider(pq_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("aws-lc-rs supports TLS 1.3")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
 }
 
 fn client_config(verifier: Arc<DidBoundVerifier>) -> ClientConfig {
-    // TLS 1.3 only (transports.md, "TLS 1.3 Only").
-    ClientConfig::builder_with_provider(provider())
+    // TLS 1.3 only (transports.md, "TLS 1.3 Only"), and it is the only
+    // version with the post-quantum groups.
+    ClientConfig::builder_with_provider(pq_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("ring supports TLS 1.3")
+        .expect("aws-lc-rs supports TLS 1.3")
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth()
@@ -417,7 +451,7 @@ struct DidBoundVerifier {
 
 impl DidBoundVerifier {
     fn new(accepted: Option<[u8; 32]>, probing: bool, ca_roots: bool) -> Self {
-        let provider = provider();
+        let provider = pq_provider();
         let mut store = RootCertStore::empty();
         // A host with no readable CA store still reaches DID-vouched servers.
         if ca_roots {
@@ -506,6 +540,70 @@ impl ServerCertVerifier for DidBoundVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server offering only classical key exchange groups is refused by
+    /// every config this module builds for a jig endpoint, and one offering
+    /// post-quantum ones is reached over them.
+    #[tokio::test]
+    async fn a_jig_endpoint_is_reached_over_post_quantum_key_exchange_only() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        use rustls::crypto::{CryptoProvider, SupportedKxGroup};
+        async fn dial(
+            server_groups: &[&'static dyn SupportedKxGroup],
+            client: ClientConfig,
+        ) -> Result<rustls::NamedGroup, String> {
+            use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+            let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+            let provider = CryptoProvider {
+                kx_groups: server_groups.to_vec(),
+                ..rustls::crypto::aws_lc_rs::default_provider()
+            };
+            let server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![ck.cert.der().clone()],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der())),
+                )
+                .unwrap();
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+            let served = tokio::spawn(async move { acceptor.accept(far).await.map(|_| ()) });
+            let name = ServerName::try_from("localhost").unwrap();
+            let dialed = tokio_rustls::TlsConnector::from(Arc::new(client))
+                .connect(name, near)
+                .await;
+            let _ = served.await;
+            let tls = dialed.map_err(|e| e.to_string())?;
+            Ok(tls
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .expect("a finished handshake has a group")
+                .name())
+        }
+        // The probing config: it accepts any certificate, so the handshake
+        // turns on the key exchange alone.
+        let any_cert = || client_config(Arc::new(DidBoundVerifier::new(None, true, false)));
+
+        let classical = dial(&[kx_group::X25519, kx_group::SECP256R1], any_cert()).await;
+        assert!(classical.is_err(), "{classical:?}");
+        assert_eq!(
+            dial(&[kx_group::SECP256R1, kx_group::X25519MLKEM768], any_cert()).await,
+            Ok(rustls::NamedGroup::X25519MLKEM768)
+        );
+        assert_eq!(
+            dial(&[kx_group::MLKEM768], any_cert()).await,
+            Ok(rustls::NamedGroup::MLKEM768)
+        );
+        for config in [pq_ca_config(), pq_system_roots_config()] {
+            assert_eq!(config.crypto_provider().kx_groups.len(), PQ_KX_GROUPS.len());
+            for (group, pq) in config.crypto_provider().kx_groups.iter().zip(PQ_KX_GROUPS) {
+                assert_eq!(group.name(), pq.name());
+            }
+        }
+    }
 
     #[test]
     fn http_base_maps_every_scheme_and_drops_the_path() {

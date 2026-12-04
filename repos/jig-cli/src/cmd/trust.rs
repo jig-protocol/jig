@@ -94,7 +94,7 @@ pub async fn server_tls(server: &str) -> Result<Config> {
 
 /// A REST client for `server` that trusts what [`server_tls`] decided.
 pub async fn http(server: &str, timeout: std::time::Duration) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().timeout(timeout);
+    let mut builder = jig_client::tls::http_client_builder().timeout(timeout);
     if let Some(config) = server_tls(server).await? {
         builder = builder.use_preconfigured_tls(config.as_ref().clone());
     }
@@ -1168,7 +1168,7 @@ fn refusal(server: &str, e: TlsError) -> anyhow::Error {
 /// (the default) fails with a bare "connection closed". Say what to do.
 async fn hint_if_tls(server: &str) -> Result<()> {
     let base = jig_client::tls::http_base(server)?;
-    let plain = reqwest::Client::builder()
+    let plain = jig_client::tls::http_client_builder()
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .context("building HTTP client")?

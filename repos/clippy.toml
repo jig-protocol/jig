@@ -1,0 +1,11 @@
+# Every HTTP client starts from `jig_pipeline::tls_policy::http_client_builder`
+# (re-exported as `jig_client::tls::http_client_builder`), which installs the
+# post-quantum-only TLS provider as the process default first. reqwest's own
+# constructors would panic without one, or build a config under whatever
+# default another caller installed.
+disallowed-methods = [
+    { path = "reqwest::Client::new", reason = "use jig_client::tls::http_client (post-quantum TLS policy)" },
+    { path = "reqwest::Client::builder", reason = "use jig_client::tls::http_client_builder (post-quantum TLS policy)" },
+    { path = "reqwest::ClientBuilder::new", reason = "use jig_client::tls::http_client_builder (post-quantum TLS policy)" },
+    { path = "reqwest::get", reason = "use jig_client::tls::http_client (post-quantum TLS policy)" },
+]

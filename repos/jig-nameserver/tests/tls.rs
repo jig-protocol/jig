@@ -70,7 +70,8 @@ async fn get(
     path: &str,
     tls: Option<&Arc<TlsConfig>>,
 ) -> reqwest::Result<reqwest::Response> {
-    let mut client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10));
+    let mut client =
+        jig_client::tls::http_client_builder().timeout(std::time::Duration::from_secs(10));
     if let Some(tls) = tls {
         client = client.use_preconfigured_tls(tls.as_ref().clone());
     }
@@ -211,7 +212,8 @@ async fn stub_tls(dir: &Path, doc: serde_json::Value) -> (std::net::SocketAddr, 
     let (cert, key) = jig_config::tls::TlsConfig::default()
         .material(dir, &["localhost".to_string()])
         .unwrap();
-    let (config, leaf) = jig_config::tls::load_rustls_config(&cert, &key).unwrap();
+    let (config, leaf) =
+        jig_config::tls::load_rustls_config(&cert, &key, jig_client::tls::pq_provider()).unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -277,7 +279,9 @@ async fn a_certificate_its_did_does_not_vouch_for_is_refused() {
     let (cert, cert_key) = jig_config::tls::TlsConfig::default()
         .material(&elsewhere.0, &["localhost".to_string()])
         .unwrap();
-    let (_, other_leaf) = jig_config::tls::load_rustls_config(&cert, &cert_key).unwrap();
+    let (_, other_leaf) =
+        jig_config::tls::load_rustls_config(&cert, &cert_key, jig_client::tls::pq_provider())
+            .unwrap();
     let binding = TlsBinding::sign(&key, other_leaf.as_ref());
     let dir = Scratch::new("wrong-binding");
     let (addr, _) = stub_tls(

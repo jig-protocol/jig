@@ -96,11 +96,13 @@ fn self_signed(dir: &Path, names: &[String]) -> Result<(PathBuf, PathBuf), Strin
 /// ALPN advertises only http/1.1 — it carries everything the edge needs today
 /// (Resend's inbound webhook POST plus client/federation WSS, which upgrade
 /// over http/1.1), so HTTP/2 is a deferred optimization rather than a
-/// requirement. Uses rustls's `ring` provider (same as the federation client
-/// config in jig-server's v0_0_2_federation_tls).
+/// requirement. `provider` decides the key exchange groups it offers: a jig
+/// server or nameserver passes `jig_client::tls::pq_provider`, so a client
+/// without post-quantum key exchange fails the handshake.
 pub fn load_rustls_config(
     cert_path: &Path,
     key_path: &Path,
+    provider: std::sync::Arc<rustls::crypto::CryptoProvider>,
 ) -> Result<(ServerConfig, CertificateDer<'static>), String> {
     // PEM parsing via rustls-pki-types rather than rustls-pemfile: the latter is
     // unmaintained (RUSTSEC-2025-0134) and was only ever a thin wrapper over
@@ -116,7 +118,9 @@ pub fn load_rustls_config(
     let key = PrivateKeyDer::from_pem_file(key_path)
         .map_err(|e| format!("reading TLS key {}: {e}", key_path.display()))?;
     // TLS 1.3 only (transports.md, "TLS 1.3 Only").
-    let mut config = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("building rustls config: {e}"))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| format!("building rustls config: {e}"))?;

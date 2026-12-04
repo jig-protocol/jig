@@ -85,7 +85,9 @@ pub fn signed_subscribe(
 pub async fn audience_for(url: &str) -> String {
     let parsed = reqwest::Url::parse(url).expect("a URL");
     let origin = parsed.origin().ascii_serialization();
-    let info: serde_json::Value = reqwest::get(format!("{origin}/.well-known/jig"))
+    let info: serde_json::Value = jig_client::tls::http_client()
+        .get(format!("{origin}/.well-known/jig"))
+        .send()
         .await
         .expect("GET /.well-known/jig")
         .json()
@@ -434,7 +436,7 @@ impl TestJigServer {
             &self.server_did_string,
             hlc,
         );
-        let client = reqwest::Client::new();
+        let client = jig_client::tls::http_client();
         let resp = client
             .post(format!("{}/api/v1/channels", self.http_url()))
             .json(&submission_payload(&block))
@@ -518,7 +520,7 @@ impl TestJigServer {
     }
 
     async fn post_channel_op(&self, path: &str, block: &BuiltBlock) -> Result<String> {
-        let resp = reqwest::Client::new()
+        let resp = jig_client::tls::http_client()
             .post(format!("{}{path}", self.http_url()))
             .json(&submission_payload(block))
             .send()
@@ -559,7 +561,7 @@ impl TestJigServer {
             server_did: owner.did().clone(),
         };
         let block = jig_client::blocks::build_member_add(owner, slug, member_did, hlc);
-        let client = reqwest::Client::new();
+        let client = jig_client::tls::http_client();
         // URL-encode the channel slug (it contains `#`).
         let url_slug = urlencode(slug);
         let resp = client
@@ -582,7 +584,7 @@ impl TestJigServer {
 
     /// Submit a pre-built block via the REST endpoint.
     pub async fn submit_block(&self, block: &BuiltBlock) -> Result<String> {
-        let client = reqwest::Client::new();
+        let client = jig_client::tls::http_client();
         let resp = client
             .post(format!("{}/api/v1/blocks", self.http_url()))
             // As a current client: it labels `public` channels (JEP-0014).
@@ -872,11 +874,11 @@ impl TestNameserver {
             .await
             .context("probing the test nameserver's TLS")?;
             let config = probed.config.context("a TLS config")?;
-            reqwest::Client::builder()
+            jig_client::tls::http_client_builder()
                 .use_preconfigured_tls(config.as_ref().clone())
                 .build()?
         } else {
-            reqwest::Client::new()
+            jig_client::tls::http_client()
         };
 
         Ok(Self {

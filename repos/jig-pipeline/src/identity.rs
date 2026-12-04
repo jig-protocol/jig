@@ -217,7 +217,7 @@ pub fn plaintext_client() -> reqwest::Client {
 /// Timeout and redirect policy for nameserver requests; a transport adds
 /// its TLS config.
 pub fn nameserver_client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+    crate::tls_policy::http_client_builder()
         .timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
 }

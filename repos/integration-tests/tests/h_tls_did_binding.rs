@@ -90,7 +90,7 @@ fn well_known(server_did: &str, binding: &TlsBinding) -> serde_json::Value {
 
 /// GET the base URL with a probed config: does it get past TLS?
 async fn reaches(base: &str, config: &Arc<jig_client::tls::TlsConfig>) -> bool {
-    reqwest::Client::builder()
+    jig_client::tls::http_client_builder()
         .use_preconfigured_tls(config.as_ref().clone())
         .build()
         .unwrap()

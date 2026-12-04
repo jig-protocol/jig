@@ -109,7 +109,7 @@ async fn bound_client(
     allow_plaintext: bool,
     timeout: std::time::Duration,
 ) -> Result<(reqwest::Client, Option<String>)> {
-    let builder = reqwest::Client::builder().timeout(timeout);
+    let builder = jig_client::tls::http_client_builder().timeout(timeout);
     let (builder, did) = if base.starts_with("http://") {
         if !allow_plaintext {
             anyhow::bail!(
