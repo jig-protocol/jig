@@ -906,12 +906,18 @@ impl Stream {
         // A channel this server sequences takes nothing from a peer but the
         // owner's move away from it.
         let me = self.ctx.server_did.to_did_jig_string();
-        let sequenced_here = self
-            .store()
-            .get_channel_by_id(&records.channel_id)
-            .ok()
-            .flatten()
-            .is_some_and(|c| jig_pipeline::handshake::same_did(&c.sequencer_did, &me));
+        let sequenced_here = match self.store().get_channel_by_id(&records.channel_id) {
+            Ok(channel) => {
+                channel.is_some_and(|c| jig_pipeline::handshake::same_did(&c.sequencer_did, &me))
+            }
+            // A store error is not "sequenced elsewhere": the frame is taken
+            // as a move, which a store error tries again. A follower's frame
+            // it was is refused there, and pulled again from the head.
+            Err(e) => {
+                tracing::warn!(channel_id = records.channel_id, "reading the channel: {e}");
+                true
+            }
+        };
         let mut last = None;
         for entry in records.entries {
             let Ok((manifest_bytes, code_bytes)) =
