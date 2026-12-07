@@ -325,6 +325,13 @@ pub enum IngestError {
         channel_id: String,
         sequencer: String,
     },
+    /// The owner moved the channel away from this server (JEP-0005 rule
+    /// 11a): it sequences nothing of it any more.
+    #[error("channel {channel_id} moved to `{sequencer}`: post it there")]
+    SequencerMoved {
+        channel_id: String,
+        sequencer: String,
+    },
     /// A `sequencer-set` this server cannot take the channel over by
     /// (JEP-0005 rule 11a).
     #[error("the sequencer move is refused: {detail}")]
@@ -517,9 +524,26 @@ pub enum IngestError {
     #[error(transparent)]
     Identity(#[from] crate::identity::IdentityError),
     #[error(transparent)]
-    Persist(#[from] crate::persist::PersistError),
+    Persist(crate::persist::PersistError),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
+}
+
+impl From<crate::persist::PersistError> for IngestError {
+    /// A move that landed while a write awaited its landing refuses it as a
+    /// write after the move is refused.
+    fn from(e: crate::persist::PersistError) -> Self {
+        match e {
+            crate::persist::PersistError::SequencerMoved {
+                channel_id,
+                sequencer,
+            } => IngestError::SequencerMoved {
+                channel_id,
+                sequencer,
+            },
+            e => IngestError::Persist(e),
+        }
+    }
 }
 
 /// Block ingest entry point. Returns the CID of the persisted block on success.
@@ -779,6 +803,27 @@ pub async fn ingest(
     // A channel another server sequences takes its blocks only from that
     // server, with that server's records (`crate::follow`): this server never
     // signs a record for it (JEP-0005 rule 12), so nothing lands here.
+    // A channel the owner moved away from this server is the new
+    // sequencer's: said so, rather than relayed as a carried channel's write.
+    // A later move back to this server makes it this server's again.
+    if takeover.is_none()
+        && let Some(chan) = resolved_channel.as_ref()
+        && let Some(moved) = ctx
+            .store
+            .channel_moves(&chan.id)?
+            .into_iter()
+            .rev()
+            .find(|m| {
+                crate::handshake::same_did(&m.previous, &server_did)
+                    || crate::handshake::same_did(&m.sequencer, &server_did)
+            })
+            .filter(|m| crate::handshake::same_did(&m.previous, &server_did))
+    {
+        return Err(IngestError::SequencerMoved {
+            channel_id: chan.id.clone(),
+            sequencer: moved.sequencer,
+        });
+    }
     if takeover.is_none()
         && let Some(chan) = resolved_channel.as_ref()
         && !chan.sequencer_did.is_empty()
@@ -1398,21 +1443,32 @@ pub async fn ingest(
                 group.channel_id = block_cid.clone();
                 ctx.store.put_mls_group(&group)?;
             }
-            // Step 5: apply effect. A declined member-add returns before
-            // step 6 stores the block.
-            crate::effect::apply_effect(
-                &ctx.store,
-                &bundle,
-                &stored_receipt.receipt_bytes,
-                &block_cid,
-            )
-            .await
-            .map_err(
-                |e| match e.downcast_ref::<crate::persist::MemberDeclined>() {
+            let effect_error =
+                |e: anyhow::Error| match e.downcast_ref::<crate::persist::MemberDeclined>() {
                     Some(_) => declined(&manifest, resolved_channel.as_ref()),
                     None => IngestError::from(e),
-                },
-            )?;
+                };
+            // Step 5: apply effect. An owner's control block on a channel
+            // this server sequences makes its write in step 6's transaction,
+            // so a landing that refuses the block (a move away that came
+            // first, or any error storing it) leaves no change behind. Any
+            // other block's effect is made here; a declined member-add
+            // returns before step 6 stores the block.
+            let landing_effect = match (signer.as_ref(), takeover.as_ref()) {
+                (Some(_), None) => crate::effect::landing_effect(&ctx.store, &manifest, &block_cid)
+                    .map_err(effect_error)?,
+                _ => None,
+            };
+            if landing_effect.is_none() {
+                crate::effect::apply_effect(
+                    &ctx.store,
+                    &bundle,
+                    &stored_receipt.receipt_bytes,
+                    &block_cid,
+                )
+                .await
+                .map_err(effect_error)?;
+            }
             // Step 6: persist block (+ its record) + receipt
             let record = match (
                 signer.as_ref(),
@@ -1438,9 +1494,15 @@ pub async fn ingest(
                         detail: "this server signs no records for the channel".to_string(),
                     });
                 }
-                (Some(signer), None, _) => {
-                    Some(ctx.store.insert_block_sequenced(&stored_block, signer)?)
-                }
+                (Some(signer), None, _) => Some(match &landing_effect {
+                    Some(effect) => ctx
+                        .store
+                        .insert_block_sequenced_with(&stored_block, signer, |conn| {
+                            effect.apply_on(conn, &manifest, &block_cid)
+                        })?
+                        .map_err(effect_error)?,
+                    None => ctx.store.insert_block_sequenced(&stored_block, signer)?,
+                }),
                 (None, _, _) => {
                     ctx.store.insert_block(&stored_block)?;
                     None

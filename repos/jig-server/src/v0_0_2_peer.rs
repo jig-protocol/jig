@@ -157,9 +157,27 @@ pub struct Registration(u64);
 
 impl PeerRegistry {
     pub fn register(&self, sender: PeerSender) -> Registration {
+        // The id is taken and the sender inserted under one lock, which
+        // `registered_since` also holds, so a scan sees each registration
+        // either in the map or at or above the mark it returns.
+        let mut live = self.lock();
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        self.lock().insert(id, sender);
+        live.insert(id, sender);
         Registration(id)
+    }
+
+    /// The peers whose connections registered at or after `mark`, and the
+    /// mark to pass next time: a caller that keeps the mark sees each new
+    /// connection once.
+    pub fn registered_since(&self, mark: u64) -> (Vec<Did>, u64) {
+        let live = self.lock();
+        let next = self.next.load(Ordering::Relaxed);
+        let peers = live
+            .iter()
+            .filter(|(id, s)| **id >= mark && !s.is_closed())
+            .map(|(_, s)| s.peer.clone())
+            .collect();
+        (peers, next)
     }
 
     pub fn unregister(&self, registration: Registration) {
