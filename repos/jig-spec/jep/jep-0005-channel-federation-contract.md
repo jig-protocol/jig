@@ -323,7 +323,9 @@ Non-goals for v0.2:
          to the cited head from the new sequencer, which serves them, and checks each
          against the range of the schedule it falls in: the old sequencer's, whoever
          serves it. It lands the set once it holds the cited head exactly. A dead old
-         sequencer therefore cannot strand it.
+         sequencer therefore cannot strand it. A follower that has stopped the channel
+         under rule 14 takes nothing for a kept set either: the set stays kept, and the
+         channel stays stopped.
        - **Past the cited head.** The follower already holds records past the cited head,
          signed by the old sequencer. Those records have applied their effects (members,
          roles, the MLS group). A follower that holds records past the cited head MUST
