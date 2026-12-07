@@ -120,6 +120,44 @@ fn lock_gaps(gaps: &StdMutex<Vec<ChainGap>>) -> MutexGuard<'_, Vec<ChainGap>> {
     gaps.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Report `gap`, merged with any gap of the same channel waiting to be
+/// taken that it overlaps or touches: heads passed on again, or further
+/// ahead, widen one range instead of piling up copies. Disjoint ranges, and
+/// other channels', stay apart.
+fn report_gap(gaps: &StdMutex<Vec<ChainGap>>, mut gap: ChainGap) {
+    let mut gaps = lock_gaps(gaps);
+    gaps.retain(|g| {
+        let joins = g.channel_id == gap.channel_id && g.from <= gap.to && gap.from <= g.to;
+        if joins {
+            gap.from = gap.from.min(g.from);
+            gap.to = gap.to.max(g.to);
+        }
+        !joins
+    });
+    gaps.push(gap);
+}
+
+/// Another head held ahead of the chain at `head`'s `seq`, with other
+/// contents: both were held to the chain's signers, so the two are its
+/// sequencer's, and the proof. `None` for the same record again.
+fn ahead_fork(
+    held: &[crate::chain::IngestRecord],
+    head: &crate::chain::IngestRecord,
+) -> Option<Box<crate::evidence::Proof>> {
+    held.iter()
+        .filter(|h| h.seq == head.seq && h.hash() != head.hash())
+        .find_map(|h| {
+            let proof = crate::chain::ChainProof {
+                channel_id: head.channel_id.clone(),
+                sequencer: head.sequencer.clone(),
+                head: Some(h.clone()),
+                record: head.clone(),
+            };
+            proof.verify().ok()?;
+            Some(Box::new(crate::evidence::Proof::Chain(Box::new(proof))))
+        })
+}
+
 fn lock_defects(
     defects: &StdMutex<Vec<crate::chain::ClockDefect>>,
 ) -> MutexGuard<'_, Vec<crate::chain::ClockDefect>> {
@@ -130,6 +168,94 @@ fn lock_defects(
 
 /// The CID of a delivered bundle, or `None` when it does not decode; opening
 /// the block refuses it then, so the record check has nothing to compare.
+/// How often a client sends one channel's head (JEP-0002 rule 10).
+pub const HEAD_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The most heads kept for a channel this session holds no chain of yet,
+/// and the most such channels: a server sends a subscriber the heads it holds
+/// before the first block, which is what starts the chain.
+const PENDING_HEADS: usize = 8;
+const PENDING_HEAD_CHANNELS: usize = 16;
+
+/// Keep `heads`, past `channel_id`'s chain, with those kept for it already:
+/// at most [`PENDING_HEADS`] for a channel, the highest, one per `seq`, and
+/// at most [`PENDING_HEAD_CHANNELS`] channels.
+fn keep_ahead(
+    kept: &mut HashMap<String, Vec<crate::chain::IngestRecord>>,
+    channel_id: &str,
+    heads: Vec<crate::chain::IngestRecord>,
+) {
+    if heads.is_empty() || (kept.len() >= PENDING_HEAD_CHANNELS && !kept.contains_key(channel_id)) {
+        return;
+    }
+    let held = kept.entry(channel_id.to_string()).or_default();
+    for head in heads {
+        if !held
+            .iter()
+            .any(|h| h.seq == head.seq && h.hash() == head.hash())
+        {
+            held.push(head);
+        }
+    }
+    held.sort_by_key(|h| std::cmp::Reverse(h.seq));
+    held.truncate(PENDING_HEADS);
+}
+
+/// What a head the server passed on shows against this session's chain.
+enum HeadShows {
+    /// A record its sequencer signed at a `seq` where the chain holds
+    /// another: the proof.
+    Forked(Box<crate::evidence::Proof>),
+    /// Past the chain's head: a gap to fill.
+    Ahead(ChainGap),
+    Nothing,
+}
+
+/// Hold `record`, a head of `channel_id`, to `chain`. The chain's signers
+/// came from the welcome or the share, never from a head.
+fn head_shows(
+    chain: &crate::chain::ChannelChain,
+    channel_id: &str,
+    record: &crate::chain::IngestRecord,
+) -> HeadShows {
+    match chain.check_seen(record, None) {
+        crate::chain::SeenCheck::Forked(proof) => {
+            HeadShows::Forked(Box::new(crate::evidence::Proof::Chain(proof)))
+        }
+        crate::chain::SeenCheck::Differs { seq } => {
+            tracing::warn!(
+                channel = %channel_id,
+                seq,
+                "a head is not the record this session verified at that seq"
+            );
+            HeadShows::Nothing
+        }
+        // A gap is half-open, so a head at the last representable seq has no
+        // end to name: nothing to fill, and nothing a real chain reaches.
+        crate::chain::SeenCheck::Ahead { to } => match to.checked_add(1) {
+            Some(end) => HeadShows::Ahead(ChainGap {
+                channel_id: channel_id.to_string(),
+                from: chain.head().map_or(0, |h| h.seq.saturating_add(1)),
+                to: end,
+            }),
+            None => HeadShows::Nothing,
+        },
+        _ => HeadShows::Nothing,
+    }
+}
+
+/// The `head` frame for `record`, the latest this session verified of its
+/// channel.
+fn head_frame(record: &crate::chain::IngestRecord) -> Option<Message> {
+    use base64::Engine as _;
+    let envelope = record.cose_bytes().ok()?;
+    let frame = Envelope::new(Frame::Head {
+        channel_id: record.channel_id.clone(),
+        record_b64: base64::engine::general_purpose::STANDARD.encode(envelope),
+    });
+    Some(Message::Text(serde_json::to_string(&frame).ok()?.into()))
+}
+
 fn block_cid_of(bundle_b64: &str) -> Option<String> {
     use base64::Engine as _;
     let bytes = base64::engine::general_purpose::STANDARD
@@ -582,6 +708,18 @@ impl Client {
         let defects_for_reader = clock_defects.clone();
         let write_tx_for_reader = write_tx.clone();
         let hook_for_reader = on_contradiction.clone();
+        // Head gossip (JEP-0002 rule 10), when the welcome granted it: the
+        // latest record verified per channel, sent at most once every
+        // `HEAD_EVERY` per channel.
+        let send_heads = welcome.capabilities.heads;
+        let mut heads_sent: HashMap<String, std::time::Instant> = HashMap::new();
+        // Heads passed on for a channel before its first block: held to the
+        // chain once that block starts it.
+        let mut heads_waiting: HashMap<String, Vec<crate::chain::IngestRecord>> = HashMap::new();
+        // Heads past the chain, their gap already reported: compared with the
+        // record the chain lands at their `seq`, so a block that carries
+        // another one there is a fork, not a gap filled.
+        let mut heads_ahead: HashMap<String, Vec<crate::chain::IngestRecord>> = HashMap::new();
         tokio::spawn(async move {
             let _cleanup = ReaderCleanup {
                 pending_subscriptions: pending_subs_for_reader.clone(),
@@ -774,13 +912,81 @@ impl Client {
                                     contradict_with(code, reason, &text, Some(Box::new(proof)));
                                     break;
                                 }
+                                let mut waiting_fork = None;
+                                if step.is_ok() {
+                                    // Heads held before the chain began report
+                                    // their gap now; those reported already
+                                    // do not again. Each still ahead stays.
+                                    let fresh = heads_waiting
+                                        .remove(&record.channel_id)
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .map(|h| (h, true));
+                                    let known = heads_ahead
+                                        .remove(&record.channel_id)
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .map(|h| (h, false));
+                                    let mut still = Vec::new();
+                                    for (head, report) in fresh.chain(known) {
+                                        match head_shows(chain, &record.channel_id, &head) {
+                                            HeadShows::Forked(proof) => {
+                                                waiting_fork = Some((head.seq, proof));
+                                                break;
+                                            }
+                                            HeadShows::Ahead(gap) => {
+                                                if let Some(proof) = ahead_fork(&still, &head) {
+                                                    waiting_fork = Some((head.seq, proof));
+                                                    break;
+                                                }
+                                                if report {
+                                                    report_gap(&gaps_for_reader, gap);
+                                                }
+                                                still.push(head);
+                                            }
+                                            HeadShows::Nothing => {}
+                                        }
+                                    }
+                                    keep_ahead(&mut heads_ahead, &record.channel_id, still);
+                                }
+                                if let Some((seq, proof)) = waiting_fork {
+                                    drop(chains);
+                                    contradict_with(
+                                        "chain-seen-forked",
+                                        format!(
+                                            "a head of channel {} is record {seq} signed by its \
+                                             sequencer, and not the one this session verified",
+                                            record.channel_id
+                                        ),
+                                        &text,
+                                        Some(proof),
+                                    );
+                                    break;
+                                }
+                                if send_heads
+                                    && step.is_ok()
+                                    && let Some(head) = chain.head().and_then(|h| h.record.as_ref())
+                                    && heads_sent
+                                        .get(&record.channel_id)
+                                        .is_none_or(|at| at.elapsed() >= HEAD_EVERY)
+                                    && let Some(frame) = head_frame(head)
+                                {
+                                    heads_sent.insert(
+                                        record.channel_id.clone(),
+                                        std::time::Instant::now(),
+                                    );
+                                    let _ = write_tx_for_reader.send(frame);
+                                }
                                 match step {
                                     Ok(crate::chain::Step::Gap { from, to }) => {
-                                        lock_gaps(&gaps_for_reader).push(ChainGap {
-                                            channel_id: record.channel_id.clone(),
-                                            from,
-                                            to,
-                                        });
+                                        report_gap(
+                                            &gaps_for_reader,
+                                            ChainGap {
+                                                channel_id: record.channel_id.clone(),
+                                                from,
+                                                to,
+                                            },
+                                        );
                                     }
                                     Ok(_) => {}
                                     Err(chain_break) => {
@@ -854,6 +1060,129 @@ impl Client {
                         // a block kind it does not implement: refused at
                         // subscribe, or ended mid-stream. A connection holds one
                         // subscription, so it ends, with the reason.
+                        // A head the server passes on (JEP-0002 rule 10):
+                        // a record signed by the channel's sequencer, held
+                        // to this session's chain like any other. A fork it
+                        // shows is the sequencer's, which may be another
+                        // server: the evidence names whose key signed both.
+                        Frame::Head {
+                            channel_id,
+                            record_b64,
+                        } if send_heads => {
+                            use base64::Engine as _;
+                            let Some(record) = base64::engine::general_purpose::STANDARD
+                                .decode(&record_b64)
+                                .ok()
+                                .and_then(|e| crate::chain::IngestRecord::from_cose(&e).ok())
+                                .filter(|r| r.channel_id == channel_id)
+                            else {
+                                continue;
+                            };
+                            let chains = lock_chains(&chains_for_reader);
+                            let Some(chain) = chains.get(&channel_id) else {
+                                drop(chains);
+                                // No chain yet, so nothing to hold a head to
+                                // but its signers: those the channel's chain
+                                // will be held to. Two of theirs at one `seq`
+                                // are a fork now, whether or not a block of
+                                // the channel ever comes.
+                                let signers = carried.get(&channel_id).unwrap_or(&sequencers);
+                                // Its signature checked, not only the DID it
+                                // names: a record that names a signer it was
+                                // not signed by is no head of theirs.
+                                let signed = signers.iter().any(|s| record.verify(s).is_ok());
+                                // Not one of them: nothing the chain will take,
+                                // and not held, so it cannot crowd out a head
+                                // that is.
+                                if !signed {
+                                    continue;
+                                }
+                                if let Some(proof) = heads_waiting
+                                    .get(&channel_id)
+                                    .and_then(|held| ahead_fork(held, &record))
+                                {
+                                    contradict_with(
+                                        "chain-seen-forked",
+                                        format!(
+                                            "two heads of channel {channel_id} are record {} \
+                                             signed by its sequencer, with other contents",
+                                            record.seq
+                                        ),
+                                        &text,
+                                        Some(proof),
+                                    );
+                                    break;
+                                }
+                                if heads_waiting.len() < PENDING_HEAD_CHANNELS
+                                    || heads_waiting.contains_key(&channel_id)
+                                {
+                                    // A replay takes no room: the same head
+                                    // again must not crowd out another
+                                    // record at its `seq`.
+                                    let waiting = heads_waiting.entry(channel_id).or_default();
+                                    if waiting.len() < PENDING_HEADS
+                                        && !waiting.iter().any(|h| h.cose == record.cose)
+                                    {
+                                        waiting.push(record);
+                                    }
+                                }
+                                continue;
+                            };
+                            match head_shows(chain, &channel_id, &record) {
+                                HeadShows::Forked(proof) => {
+                                    drop(chains);
+                                    contradict_with(
+                                        "chain-seen-forked",
+                                        format!(
+                                            "a head of channel {channel_id} is record {} signed \
+                                             by its sequencer, and not the one this session \
+                                             verified",
+                                            record.seq
+                                        ),
+                                        &text,
+                                        Some(proof),
+                                    );
+                                    break;
+                                }
+                                HeadShows::Ahead(gap) => {
+                                    drop(chains);
+                                    // Another head held at its `seq`: two
+                                    // records there, whether or not a block
+                                    // ever lands one.
+                                    if let Some(proof) = heads_ahead
+                                        .get(&channel_id)
+                                        .and_then(|held| ahead_fork(held, &record))
+                                    {
+                                        contradict_with(
+                                            "chain-seen-forked",
+                                            format!(
+                                                "two heads of channel {channel_id} are record {} \
+                                                 signed by its sequencer, with other contents",
+                                                record.seq
+                                            ),
+                                            &text,
+                                            Some(proof),
+                                        );
+                                        break;
+                                    }
+                                    report_gap(&gaps_for_reader, gap);
+                                    keep_ahead(&mut heads_ahead, &channel_id, vec![record]);
+                                }
+                                HeadShows::Nothing => {}
+                            }
+                        }
+                        // The answers to a head, which is no request: never
+                        // taken as a subscribe's or a submit's. Heads go at
+                        // most once every `HEAD_EVERY` per channel already.
+                        Frame::Error {
+                            code,
+                            retry_after_ms,
+                            ..
+                        } if code == jig_pipeline::heads::HEADS_RATE_LIMITED
+                            || code == jig_pipeline::heads::HEADS_NOT_NEGOTIATED =>
+                        {
+                            tracing::debug!(code, ?retry_after_ms, "a head was refused");
+                        }
                         Frame::Error { code, message, .. }
                             if code == jig_pipeline::fanout::CHANNEL_NEEDS_UPGRADE =>
                         {
@@ -1376,6 +1705,17 @@ mod tests {
         key: &ed25519_dalek::SigningKey,
         request_auth: Vec<String>,
     ) -> Option<String> {
+        welcome_reply_granting(text, key, request_auth, false)
+    }
+
+    /// [`welcome_reply_accepting`], from a server that implements head
+    /// gossip when `heads`.
+    fn welcome_reply_granting(
+        text: &str,
+        key: &ed25519_dalek::SigningKey,
+        request_auth: Vec<String>,
+        heads: bool,
+    ) -> Option<String> {
         let env: Envelope = serde_json::from_str(text).ok()?;
         let Frame::Hello {
             versions,
@@ -1401,6 +1741,7 @@ mod tests {
                     execution: true,
                     federation: false,
                     request_auth,
+                    heads,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -1433,6 +1774,15 @@ mod tests {
         key: ed25519_dalek::SigningKey,
         after_welcome: Vec<String>,
     ) -> (String, Arc<StdMutex<Option<u16>>>) {
+        start_scripted_server_granting(key, after_welcome, false).await
+    }
+
+    /// [`start_scripted_server_with_key`], granting head gossip when `heads`.
+    async fn start_scripted_server_granting(
+        key: ed25519_dalek::SigningKey,
+        after_welcome: Vec<String>,
+        heads: bool,
+    ) -> (String, Arc<StdMutex<Option<u16>>>) {
         use tokio::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -1447,7 +1797,12 @@ mod tests {
             };
             while let Some(Ok(msg)) = ws.next().await {
                 if let Message::Text(text) = msg
-                    && let Some(reply) = welcome_reply(&text, &key)
+                    && let Some(reply) = welcome_reply_granting(
+                        &text,
+                        &key,
+                        vec![jig_core::request_auth::VERSION.to_string()],
+                        heads,
+                    )
                 {
                     let _ = ws.send(Message::Text(reply.into())).await;
                     break;
@@ -2353,6 +2708,38 @@ mod tests {
         out
     }
 
+    /// A head at the last representable seq has no half-open end: it shows
+    /// nothing, rather than a gap that wraps or a panic. One below it is an
+    /// ordinary gap.
+    #[test]
+    fn a_head_at_the_last_seq_shows_no_gap() {
+        let key = test_signing_key();
+        let blocks = bundles(1);
+        let records = records_for(&key, &[blocks[0].1.as_str()]);
+        let did =
+            jig_core::Did::from_ed25519_pubkey(key.verifying_key().as_bytes()).to_did_jig_string();
+        let mut chain = crate::chain::ChannelChain::new(&records[0].channel_id, &did, None);
+        chain.accept(&records[0], None).unwrap();
+        let at = |seq: u64| {
+            jig_pipeline::ingest_record::RecordSigner {
+                channel_id: records[0].channel_id.clone(),
+                key: &key,
+                ingest_wall_ms: 1,
+                ingest_logical: 0,
+            }
+            .sign(seq, &blocks[0].1, [7; 32])
+            .unwrap()
+        };
+        assert!(matches!(
+            head_shows(&chain, &records[0].channel_id, &at(u64::MAX)),
+            HeadShows::Nothing
+        ));
+        match head_shows(&chain, &records[0].channel_id, &at(u64::MAX - 1)) {
+            HeadShows::Ahead(gap) => assert_eq!((gap.from, gap.to), (1, u64::MAX)),
+            _ => panic!("expected a gap"),
+        }
+    }
+
     #[tokio::test]
     async fn a_chain_that_continues_is_delivered_and_a_gap_is_reported() {
         let key = test_signing_key();
@@ -2381,6 +2768,322 @@ mod tests {
             }]
         );
         assert_eq!(*close_code.lock().unwrap(), None);
+    }
+
+    /// The heads a server passes on at subscribe arrive before the first
+    /// block, which starts the channel's chain: they are kept, and held to
+    /// the chain once it exists. One past it is a gap to fill.
+    #[tokio::test]
+    async fn a_head_before_the_first_block_is_held_to_the_chain_it_starts() {
+        use base64::Engine as _;
+        let key = test_signing_key();
+        let blocks = bundles(6);
+        let cids: Vec<&str> = blocks.iter().map(|(_, c)| c.as_str()).collect();
+        let records = records_for(&key, &cids);
+        let head = serde_json::to_string(&Envelope::new(Frame::Head {
+            channel_id: records[5].channel_id.clone(),
+            record_b64: base64::engine::general_purpose::STANDARD
+                .encode(records[5].cose_bytes().unwrap()),
+        }))
+        .unwrap();
+        let frames = vec![head, block_frame(&records[0], &blocks[0].0)];
+        let (url, _) = start_scripted_server_granting(key, frames, true).await;
+        let client = Client::connect(&url, test_identity()).await.unwrap();
+        let mut stream = client.subscribe_channel("#hello").await.unwrap();
+        assert_eq!(stream.next().await.unwrap().ingest.unwrap().seq, 0);
+        assert!(client.contradiction().is_none());
+        assert_eq!(
+            client.take_chain_gaps(),
+            vec![ChainGap {
+                channel_id: records[0].channel_id.clone(),
+                from: 1,
+                to: 6
+            }]
+        );
+    }
+
+    /// Two heads past the chain at one `seq`, with other contents, are a
+    /// fork as they arrive, whether the chain had started or starts after
+    /// them: no block need ever land there. Heads not signed by the
+    /// channel's sequencer, whatever DID they name, are not held. The same
+    /// head again is one gap, reported once.
+    #[tokio::test]
+    async fn two_heads_ahead_at_one_seq_are_a_fork_without_a_block() {
+        use base64::Engine as _;
+        let key = test_signing_key();
+        let blocks = bundles(3);
+        let records = records_for(&key, &[blocks[0].1.as_str(), blocks[1].1.as_str()]);
+        let other = jig_pipeline::ingest_record::RecordSigner {
+            channel_id: records[0].channel_id.clone(),
+            key: &key,
+            ingest_wall_ms: 1,
+            ingest_logical: 0,
+        }
+        .sign(1, &blocks[2].1, records[0].hash())
+        .unwrap();
+        let head = |r: &jig_pipeline::ingest_record::IngestRecord| {
+            serde_json::to_string(&Envelope::new(Frame::Head {
+                channel_id: r.channel_id.clone(),
+                record_b64: base64::engine::general_purpose::STANDARD
+                    .encode(r.cose_bytes().unwrap()),
+            }))
+            .unwrap()
+        };
+
+        // After the chain starts, and before it.
+        for frames in [
+            vec![
+                block_frame(&records[0], &blocks[0].0),
+                head(&records[1]),
+                head(&other),
+            ],
+            vec![
+                head(&records[1]),
+                head(&other),
+                block_frame(&records[0], &blocks[0].0),
+            ],
+            // A fresh subscriber the server sends both heads, and no block.
+            vec![head(&records[1]), head(&other)],
+            // Heads by a key the channel is not held to fill no room first.
+            {
+                let mut frames: Vec<String> = (0..PENDING_HEADS as u64)
+                    .map(|i| {
+                        head(
+                            &jig_pipeline::ingest_record::RecordSigner {
+                                channel_id: records[0].channel_id.clone(),
+                                key: &test_signing_key(),
+                                ingest_wall_ms: 1,
+                                ingest_logical: 0,
+                            }
+                            .sign(100 + i, &blocks[2].1, records[0].hash())
+                            .unwrap(),
+                        )
+                    })
+                    .collect();
+                frames.push(head(&records[1]));
+                frames.push(head(&other));
+                frames
+            },
+            // Nor do heads that name the channel's sequencer but were signed
+            // by another key.
+            {
+                let forger = test_signing_key();
+                let mut frames: Vec<String> = (0..PENDING_HEADS as u64)
+                    .map(|i| {
+                        let mut forged = jig_pipeline::ingest_record::RecordSigner {
+                            channel_id: records[0].channel_id.clone(),
+                            key: &forger,
+                            ingest_wall_ms: 1,
+                            ingest_logical: 0,
+                        }
+                        .sign(100 + i, &blocks[2].1, records[0].hash())
+                        .unwrap();
+                        forged.sequencer = records[0].sequencer.clone();
+                        forged.cose = base64::engine::general_purpose::STANDARD
+                            .encode(jig_core::cose::sign1(&forger, &forged.payload().unwrap()));
+                        head(&forged)
+                    })
+                    .collect();
+                frames.push(head(&records[1]));
+                frames.push(head(&other));
+                frames
+            },
+        ] {
+            let (url, _) = start_scripted_server_granting(key.clone(), frames, true).await;
+            let client = Client::connect(&url, test_identity()).await.unwrap();
+            let _stream = client.subscribe_channel("#hello").await.unwrap();
+            let c = await_contradiction(&client).await;
+            assert_eq!(c.code, "chain-seen-forked");
+            let Some(proof) = c.proof else {
+                panic!("both heads are the proof");
+            };
+            let crate::evidence::Proof::Chain(proof) = *proof else {
+                panic!("a chain proof");
+            };
+            assert!(proof.verify().is_ok());
+        }
+
+        // Replays before the chain starts take no room: PENDING_HEADS + 1
+        // copies of one head, then the other record, then the first block.
+        let mut frames: Vec<String> = (0..=PENDING_HEADS).map(|_| head(&records[1])).collect();
+        frames.push(head(&other));
+        frames.push(block_frame(&records[0], &blocks[0].0));
+        let (url, _) = start_scripted_server_granting(key.clone(), frames, true).await;
+        let client = Client::connect(&url, test_identity()).await.unwrap();
+        let _stream = client.subscribe_channel("#hello").await.unwrap();
+        assert_eq!(await_contradiction(&client).await.code, "chain-seen-forked");
+
+        // The same head three times: one gap.
+        let frames = vec![
+            block_frame(&records[0], &blocks[0].0),
+            head(&records[1]),
+            head(&records[1]),
+            head(&records[1]),
+        ];
+        let (url, _) = start_scripted_server_granting(key, frames, true).await;
+        let client = Client::connect(&url, test_identity()).await.unwrap();
+        let mut stream = client.subscribe_channel("#hello").await.unwrap();
+        assert_eq!(stream.next().await.unwrap().ingest.unwrap().seq, 0);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(client.take_chain_gaps().len(), 1);
+        assert!(client.contradiction().is_none());
+    }
+
+    /// Gaps waiting to be taken merge per channel: a block's gap over a
+    /// range a head reported already is not reported twice, and heads
+    /// further ahead widen one range rather than add ranges.
+    #[tokio::test]
+    async fn gaps_from_heads_and_blocks_merge() {
+        use base64::Engine as _;
+        let key = test_signing_key();
+        let blocks = bundles(5);
+        let cids: Vec<&str> = blocks.iter().map(|(_, c)| c.as_str()).collect();
+        let records = records_for(&key, &cids);
+        let head = |r: &jig_pipeline::ingest_record::IngestRecord| {
+            serde_json::to_string(&Envelope::new(Frame::Head {
+                channel_id: r.channel_id.clone(),
+                record_b64: base64::engine::general_purpose::STANDARD
+                    .encode(r.cose_bytes().unwrap()),
+            }))
+            .unwrap()
+        };
+        let channel = records[0].channel_id.clone();
+        let gap = |from, to| ChainGap {
+            channel_id: channel.clone(),
+            from,
+            to,
+        };
+        let run = |frames: Vec<String>, delivered: usize| {
+            let key = key.clone();
+            async move {
+                let (url, _) = start_scripted_server_granting(key, frames, true).await;
+                let client = Client::connect(&url, test_identity()).await.unwrap();
+                let mut stream = client.subscribe_channel("#hello").await.unwrap();
+                for _ in 0..delivered {
+                    stream.next().await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(client.contradiction().is_none());
+                client.take_chain_gaps()
+            }
+        };
+
+        // Record 1 verified, a head at 2, then the block at 3: one gap, 2..3.
+        let got = run(
+            vec![
+                block_frame(&records[0], &blocks[0].0),
+                block_frame(&records[1], &blocks[1].0),
+                head(&records[2]),
+                block_frame(&records[3], &blocks[3].0),
+            ],
+            3,
+        )
+        .await;
+        assert_eq!(got, vec![gap(2, 3)]);
+
+        // Record 0 verified, heads at 2, 3 and 4: one gap, 1..5.
+        let got = run(
+            vec![
+                block_frame(&records[0], &blocks[0].0),
+                head(&records[2]),
+                head(&records[3]),
+                head(&records[4]),
+            ],
+            1,
+        )
+        .await;
+        assert_eq!(got, vec![gap(1, 5)]);
+    }
+
+    /// A head past the chain is a gap, and it is kept: a block that later
+    /// lands another record at its `seq` is a fork, not that gap filled. One
+    /// that lands the same record passes.
+    #[tokio::test]
+    async fn a_block_landing_another_record_where_a_head_is_ahead_is_a_fork() {
+        use base64::Engine as _;
+        let key = test_signing_key();
+        let blocks = bundles(3);
+        let records = records_for(&key, &[blocks[0].1.as_str(), blocks[1].1.as_str()]);
+        let other = jig_pipeline::ingest_record::RecordSigner {
+            channel_id: records[0].channel_id.clone(),
+            key: &key,
+            ingest_wall_ms: 1,
+            ingest_logical: 0,
+        }
+        .sign(1, &blocks[2].1, records[0].hash())
+        .unwrap();
+        let head = |r: &jig_pipeline::ingest_record::IngestRecord| {
+            serde_json::to_string(&Envelope::new(Frame::Head {
+                channel_id: r.channel_id.clone(),
+                record_b64: base64::engine::general_purpose::STANDARD
+                    .encode(r.cose_bytes().unwrap()),
+            }))
+            .unwrap()
+        };
+
+        // The head's own record lands: no contradiction.
+        let frames = vec![
+            block_frame(&records[0], &blocks[0].0),
+            head(&records[1]),
+            block_frame(&records[1], &blocks[1].0),
+        ];
+        let (url, _) = start_scripted_server_granting(key.clone(), frames, true).await;
+        let client = Client::connect(&url, test_identity()).await.unwrap();
+        let mut stream = client.subscribe_channel("#hello").await.unwrap();
+        assert_eq!(stream.next().await.unwrap().ingest.unwrap().seq, 0);
+        assert_eq!(stream.next().await.unwrap().ingest.unwrap().seq, 1);
+        assert!(client.contradiction().is_none());
+
+        // Another record lands there: a fork, with the head as one half.
+        let frames = vec![
+            block_frame(&records[0], &blocks[0].0),
+            head(&records[1]),
+            block_frame(&other, &blocks[2].0),
+        ];
+        let (url, _) = start_scripted_server_granting(key, frames, true).await;
+        let client = Client::connect(&url, test_identity()).await.unwrap();
+        let mut stream = client.subscribe_channel("#hello").await.unwrap();
+        assert_eq!(stream.next().await.unwrap().ingest.unwrap().seq, 0);
+        // The contradiction ends the stream; without it, the other record
+        // would be delivered and the stream left open.
+        let rest = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut delivered = 0;
+            while stream.next().await.is_some() {
+                delivered += 1;
+            }
+            delivered
+        })
+        .await;
+        assert_eq!(rest, Ok(0), "nothing past record 0 is delivered");
+        let c = client.contradiction().expect("a fork");
+        assert_eq!(c.code, "chain-seen-forked");
+        assert!(c.proof.is_some(), "with both records as the proof");
+    }
+
+    /// A refused head answers no request: a submit waiting when it arrives
+    /// gets its own answer, not that refusal.
+    #[tokio::test]
+    async fn a_refused_head_is_not_read_as_a_submits_answer() {
+        let (url, _) = start_test_server(|env| async move {
+            match env.frame {
+                Frame::Submit { bundle_b64, .. } => vec![
+                    Envelope::new(Frame::Error {
+                        status: Some(429),
+                        code: jig_pipeline::heads::HEADS_RATE_LIMITED.to_string(),
+                        ref_cid: None,
+                        message: "head frames past this connection's limit".into(),
+                        retry_after_ms: Some(1000),
+                    }),
+                    ack(&bundle_b64),
+                ],
+                _ => vec![],
+            }
+        })
+        .await;
+        let client = Client::connect(&url, test_identity()).await.unwrap();
+        let block = text_block(&client, "hello");
+        let expected = block.cid();
+        assert_eq!(client.submit(block).await.unwrap(), expected);
     }
 
     /// A channel the server carries for its owner: its records are the
@@ -2501,6 +3204,7 @@ mod tests {
             welcome: contradiction.welcome.clone(),
             items: contradiction.evidence.clone(),
             proof: contradiction.proof.clone().map(|p| *p),
+            key_links: Vec::new(),
         };
         let checked = crate::evidence::verify(&bundle).unwrap();
         assert!(

@@ -279,6 +279,10 @@ fn keep_bundle_in(
         welcome: c.welcome.clone(),
         items: c.evidence.clone(),
         proof,
+        // The pin's links to the DID the evidence is held against: records
+        // signed under an earlier key of the server's prove as much as ones
+        // signed under the key it has now.
+        key_links: jig_client::pins::links_along(&pin.links, server_did),
     };
     // Only a proof that holds here, from the bundle alone, makes it sticky.
     let proven = verify(&bundle).ok().and_then(|checked| checked.proven);
@@ -1485,6 +1489,93 @@ mod tests {
         let e = check(path.clone(), vec![early]).await.unwrap_err();
         assert!(e.to_string().contains("placed before"), "{e:#}");
         assert!(Pins::load(&path).unwrap().refusal(SERVER).is_some());
+    }
+
+    /// A fork in records the server signed before it moved to another key,
+    /// found after the pin followed it there: kept with the key links that
+    /// tie the old key to the new, so the proof holds against the server the
+    /// pin names, and the refusal stays for every later connection.
+    #[tokio::test]
+    async fn a_fork_under_a_key_the_server_left_is_refused_after_the_rotation() {
+        use base64::Engine as _;
+        use jig_core::key_link::{Audience, SignedKeyLink};
+        let (earlier, now) = (
+            jig_core::crypto::ed25519::generate_signing_key(),
+            jig_core::crypto::ed25519::generate_signing_key(),
+        );
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let r0 = sign(&earlier, 0, "bafyCreate", GENESIS_PREV);
+        let r1 = sign(&earlier, 1, "b1", r0.hash());
+        let r2 = sign(&earlier, 2, "b2", r1.hash());
+        let other2 = sign(&earlier, 2, "bOther", r1.hash());
+        let keys = tempfile::tempdir().unwrap();
+        let author = jig_client::Identity::generate_for_tests(keys.path());
+        let who = jig_client::Identity::generate_for_tests(keys.path());
+
+        // The history verified under the earlier key, then the server's move.
+        let dir = tempfile::tempdir().unwrap();
+        let path = pinned(dir.path(), &earlier, Some(&r0));
+        check_chain_in(&path, &who, None, SERVER, "#ops", &[r1.clone(), r2.clone()])
+            .await
+            .unwrap();
+        let link = base64::engine::general_purpose::STANDARD.encode(
+            SignedKeyLink::sign(&earlier, &now, Audience::Public, 1)
+                .unwrap()
+                .envelope(),
+        );
+        let mut pins = Pins::load(&path).unwrap();
+        pins.move_server(
+            SERVER,
+            &did(&earlier),
+            &did(&now),
+            std::slice::from_ref(&link),
+        )
+        .unwrap();
+
+        // A block placed under the new key, carrying the other record 2.
+        let forked = delivered_with_seen(&author, &other2, |cid: &str| {
+            RecordSigner {
+                channel_id: label_cid("bafyCreate"),
+                key: &now,
+                ingest_wall_ms: 2_000,
+                ingest_logical: 0,
+            }
+            .sign(3, cid, r2.hash())
+            .unwrap()
+        });
+        let e = check_seen_in(
+            &path,
+            &who,
+            Some("did:jig:zaudience"),
+            SERVER,
+            "#ops",
+            &[forked],
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("another history"), "{e:#}");
+
+        // Kept against the DID pinned now, with the link from the earlier
+        // one, and it holds from the bundle alone.
+        let sticky = Pins::load(&path).unwrap().refusal(SERVER).cloned();
+        let sticky = sticky.expect("a fork proven under the earlier key is sticky");
+        let bundle = jig_client::evidence::EvidenceStore::new(&evidence_dir(&path))
+            .get(&sticky.bundle)
+            .unwrap();
+        assert_eq!(bundle.server_did, did(&now));
+        assert_eq!(bundle.key_links, [link]);
+        assert!(
+            jig_client::evidence::verify(&bundle)
+                .unwrap()
+                .proven
+                .is_some()
+        );
+
+        // Reconnecting, the server is still refused.
+        let refused = refuse_if_sticky(&Pins::load(&path).unwrap(), SERVER).unwrap_err();
+        assert!(refused.to_string().contains(&sticky.bundle), "{refused}");
     }
 
     #[test]
