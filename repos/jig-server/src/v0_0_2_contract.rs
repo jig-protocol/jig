@@ -2874,6 +2874,26 @@ mod tests {
         assert!(!listed.contains("needs peer"), "{listed}");
     }
 
+    /// A channel stopped at a fork takes nothing for a kept move, so a move
+    /// to a server that is not a peer is not reported as waiting on it.
+    #[tokio::test]
+    async fn a_forked_channel_reports_no_move_waiting_on_a_peer() {
+        let p = pair(OfferPolicy::Accept).await;
+        let channel = p.shared(1).await;
+        let new = did_of(&SigningKey::from_bytes(&[47; 32]));
+        let store = &p.follower.ingest_ctx.store;
+        store
+            .keep_pending_move_for_tests(&channel, u64::MAX >> 1, &new)
+            .unwrap();
+        store
+            .execute_for_tests(&format!(
+                "INSERT INTO chain_evidence (channel_id, seq, held, offered, found_at)
+                 VALUES ('{channel}', 1, x'01', x'02', 0);"
+            ))
+            .unwrap();
+        assert_eq!(p.follows.stream.move_pulls(), Default::default());
+    }
+
     /// A whole move between two servers (JEP-0005 rule 11a): the owner asks
     /// the server that carries its channel for a move accept, signs the
     /// `sequencer-set` citing the head it names, and submits it there. That

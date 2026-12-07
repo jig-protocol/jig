@@ -875,6 +875,15 @@ impl Stream {
             })
         });
         for (channel_id, moved) in pending {
+            // Stopped at a fork (JEP-0005 rule 14): it takes nothing for the
+            // move, so there is no peer to wait for either.
+            if !self
+                .store()
+                .chain_evidence(&channel_id)
+                .is_ok_and(|e| e.is_empty())
+            {
+                continue;
+            }
             if let Some(sequencer) = move_peer(&self.federation, &moved.sequencer) {
                 pulls.ask.push((channel_id, sequencer));
             } else if reported.insert((channel_id.clone(), moved.seq, moved.sequencer.clone())) {
