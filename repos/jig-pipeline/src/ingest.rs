@@ -715,6 +715,30 @@ pub async fn ingest(
     let block_channel = channel_id_of(&ctx.store, kind, &manifest, &block_cid)?;
     let channel_id = block_channel.as_ref().and_then(|c| c.id.as_deref());
     let channel_named = block_channel.as_ref().map(|c| c.named.as_str());
+    // JEP-0005 rule 7b: a block is judged and sequenced under its channel's
+    // gate, exclusive for a block that changes the channel and shared for
+    // content, so the rights it is judged by are its rights at the seq it is
+    // given. Without it an old key's block, checked just before its key link
+    // lands, could still be sequenced after the link. Held to the landing,
+    // and let go before delivery.
+    #[cfg(test)]
+    AT_THE_GATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(block_cid.clone());
+    let mut channel_gate = match channel_id {
+        Some(id) => Some(
+            ctx.store
+                .gate_channel(id, crate::authorize_write::changes_the_channel(kind))
+                .await,
+        ),
+        None => None,
+    };
+    #[cfg(test)]
+    PAST_THE_GATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(block_cid.clone());
     let mut resolved_channel = match channel_id {
         Some(id) => ctx.store.get_channel_by_id(id)?,
         None => None,
@@ -775,12 +799,31 @@ pub async fn ingest(
                 via: via.to_did_jig_string(),
             });
         }
-        if !jig_core::contract::grant_allows(*grant, kind) {
-            return Err(IngestError::GrantRefused {
+        // The share as it stands under the gate, not as it stood when the
+        // relay took the block: an unshare while the block waited for the
+        // gate ends it, and a narrower share narrows it.
+        let held = ctx
+            .store
+            .contract_offers_for(
+                shared,
+                &via.to_did_jig_string(),
+                crate::contracts::Side::Owner,
+                crate::contracts::OfferState::Accepted,
+            )?
+            .pop()
+            .ok_or_else(|| IngestError::RelayedOutsideShare {
                 kind: kind_str.to_string(),
-                grant: grant.as_str(),
+                channel_id: shared.clone(),
                 via: via.to_did_jig_string(),
-            });
+            })?;
+        for grant in [*grant, held.grant] {
+            if !jig_core::contract::grant_allows(grant, kind) {
+                return Err(IngestError::GrantRefused {
+                    kind: kind_str.to_string(),
+                    grant: grant.as_str(),
+                    via: via.to_did_jig_string(),
+                });
+            }
         }
     }
     // JEP-0014 rule 5: a client that predates tiers cannot show the `public`
@@ -1514,6 +1557,9 @@ pub async fn ingest(
                 _ => return Err(refused_at_landing(guard_refusal, kind_str)),
             };
             witness_record(ctx, record.as_ref());
+            // Landed with its record: its place in the chain is fixed, so
+            // the receipt is rendered with the channel's gate let go.
+            drop(channel_gate.take());
             if let Some(input) = render_input.take() {
                 stored_receipt = receipt_after_landing(ctx, input, &block_cid, record).await;
             }
@@ -1595,8 +1641,10 @@ pub async fn ingest(
                 }
             };
             witness_record(ctx, record.as_ref());
-            // The receipt is written before fanout below, so no subscriber or peer sees the
-            // block without it.
+            // Landed with its record: the receipt is rendered with the
+            // channel's gate let go. It is written before fanout below, so
+            // no subscriber or peer sees the block without it.
+            drop(channel_gate.take());
             if let Some(input) = render_input.take() {
                 stored_receipt = receipt_after_landing(ctx, input, &block_cid, record).await;
             }
@@ -1605,6 +1653,9 @@ pub async fn ingest(
             }
         }
     }
+
+    // Landed: the next control block of the channel may be judged.
+    drop(channel_gate);
 
     // Channel membership for bridge-sink dispatch. Step 3b resolved the row
     // BEFORE `apply_effect`; a control-plane block has just changed
@@ -1725,6 +1776,17 @@ thread_local! {
     pub(crate) static BEFORE_LANDING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
+
+/// The blocks that have come to their channel's gate, by CID, before
+/// taking it: a test sees that a block it started has reached the gate.
+#[cfg(test)]
+pub(crate) static AT_THE_GATE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The blocks that have taken their channel's gate, by CID, in order: a
+/// test sees that a block waiting at a held gate has not gone on to be
+/// judged, which every block is only past the gate.
+#[cfg(test)]
+pub(crate) static PAST_THE_GATE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 fn run_before_landing_hook() {
@@ -6526,6 +6588,466 @@ mod tests {
         )
         .await
         .expect("role-assign on an mls channel");
+    }
+
+    /// JEP-0005 rule 7b, at the source: a control block is judged and
+    /// sequenced under its channel's gate. An archive signed by the
+    /// creator's old key, submitted while the creator's key link holds the
+    /// gate, waits; the link lands; the archive is then judged after it and
+    /// refused, and the channel stays. (Promote takes the same gate, but a
+    /// tier is fixed, so it never lands.) The new key archives.
+    #[tokio::test]
+    async fn an_old_keys_archive_racing_its_key_link_is_refused() {
+        let ctx = test_ctx_allowing(&["channel-create", "channel-archive", "key-link"]);
+        let (owner, owner2) = (person(), person());
+        let chan = plain(
+            &ctx,
+            &owner,
+            BlockKind::ChannelCreate,
+            serde_json::json!({"slug": "#team"}),
+        )
+        .await
+        .unwrap();
+
+        // The key link is in flight: it holds the channel's gate.
+        let gate = ctx.store.gate_channel(&chan, true).await;
+        let archive = plain(
+            &ctx,
+            &owner,
+            BlockKind::ChannelArchive,
+            serde_json::json!({"channel_id": chan}),
+        );
+        tokio::pin!(archive);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut archive)
+                .await
+                .is_err(),
+            "the old key's archive waits at the gate, unjudged"
+        );
+        let (mb, cb, sig) = signed_parts(
+            &owner2.key,
+            BlockKind::KeyLink,
+            jig_core::EncryptionSuite::Unencrypted,
+            key_link(&owner, &owner2, &chan, None),
+        );
+        ctx.store
+            .insert_block_sequenced(
+                &StoredBlock {
+                    cid: crate::ingest_record::label_cid("the link in the window"),
+                    channel_id: Some(chan.clone()),
+                    block_kind: "key-link".to_string(),
+                    sender_did: owner2.did.clone(),
+                    sender_sig: sig,
+                    bundle_bytes: serde_json::to_vec(&(&mb, &cb)).unwrap(),
+                    is_synthetic: true,
+                    hlc_wall_ms: 0,
+                    hlc_logical: 0,
+                    hlc_origin: String::new(),
+                    posted_at: 0,
+                    origin_server: String::new(),
+                    federated_from: None,
+                },
+                &crate::ingest_record::RecordSigner {
+                    channel_id: chan.clone(),
+                    key: &ctx.server_key,
+                    ingest_wall_ms: 0,
+                    ingest_logical: 0,
+                },
+            )
+            .unwrap();
+        drop(gate);
+
+        let refused = archive.await;
+        assert!(
+            matches!(refused, Err(IngestError::NotChannelOwner { .. })),
+            "judged after the link: {refused:?}"
+        );
+        assert!(ctx.store.get_channel_by_id(&chan).unwrap().is_some());
+        plain(
+            &ctx,
+            &owner2,
+            BlockKind::ChannelArchive,
+            serde_json::json!({"channel_id": chan}),
+        )
+        .await
+        .expect("the new key archives");
+        assert!(ctx.store.get_channel_by_id(&chan).unwrap().is_none());
+    }
+
+    fn cid_of(parts: &(Vec<u8>, Vec<u8>, Vec<u8>)) -> String {
+        jig_core::BlockBundle {
+            manifest_bytes: &parts.0,
+            code_bytes: &parts.1,
+            resources: vec![],
+        }
+        .block_cid()
+        .unwrap()
+        .to_string()
+    }
+
+    /// Whether the block `cid` came to its channel's gate and, a while
+    /// later, has still not passed it. Called from a landing hook.
+    fn waits_at_gate(cid: &str) -> bool {
+        let arrived = || super::AT_THE_GATE.lock().unwrap().iter().any(|c| c == cid);
+        for _ in 0..500 {
+            if arrived() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        arrived()
+            && !super::PAST_THE_GATE
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == cid)
+    }
+
+    /// JEP-0005 rule 7b, for content: a post takes its channel's gate shared,
+    /// so while a key link holds it exclusive, a post signed by the old key
+    /// waits, unjudged, and is judged and ordered after the link. Wherever a
+    /// poster's membership is checked, it is then checked against the moved
+    /// membership.
+    ///
+    /// Today only a channel that is not open checks a poster's membership,
+    /// and those are `mls`, which take no key link yet; a restricted
+    /// plaintext channel is frozen. So this shows the order on an open
+    /// channel, where the post is still accepted. The refusal follows with
+    /// the MLS leaf swap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_old_keys_post_racing_its_key_link_is_judged_after_it() {
+        let ctx = test_ctx_allowing(&["channel-create", "member-add", "text-render", "key-link"]);
+        let (owner, member, member2) = (person(), person(), person());
+        let chan = plain(
+            &ctx,
+            &owner,
+            BlockKind::ChannelCreate,
+            serde_json::json!({"slug": "#team"}),
+        )
+        .await
+        .unwrap();
+        plain(
+            &ctx,
+            &owner,
+            BlockKind::MemberAdd,
+            serde_json::json!({"channel_id": chan, "member_did": member.did}),
+        )
+        .await
+        .unwrap();
+        let hi = serde_json::json!({"channel_id": chan, "body": "hi"});
+
+        // The member's key link, through ingest. At its landing, with the
+        // gate held exclusive, the old key's post is started on another
+        // worker and given time: it waits at the gate, unjudged, and is
+        // judged and ordered once the link has landed.
+        let ctx = std::sync::Arc::new(ctx);
+        let post = signed_parts(
+            &member.key,
+            BlockKind::TextRender,
+            jig_core::EncryptionSuite::Unencrypted,
+            hi,
+        );
+        let post_cid = jig_core::BlockBundle {
+            manifest_bytes: &post.0,
+            code_bytes: &post.1,
+            resources: vec![],
+        }
+        .block_cid()
+        .unwrap()
+        .to_string();
+        let (hook_ctx, channel, post_cid_hook) = (ctx.clone(), chan.clone(), post_cid.clone());
+        let started: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<_>>>> =
+            std::sync::Arc::default();
+        let hook_started = started.clone();
+        let held_unjudged = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = held_unjudged.clone();
+        super::BEFORE_LANDING.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let (m, c, sig) = post;
+                let ctx = hook_ctx.clone();
+                *hook_started.lock().unwrap() = Some(tokio::spawn(async move {
+                    do_ingest(
+                        &ctx,
+                        m,
+                        c,
+                        sig,
+                        IngestSource::LocalClient {
+                            conn_id: 2,
+                            tiers: true,
+                        },
+                    )
+                    .await
+                }));
+                // Until the post has come to the gate, then a while longer.
+                let arrived = || super::AT_THE_GATE.lock().unwrap().contains(&post_cid_hook);
+                for _ in 0..500 {
+                    if arrived() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let past = super::PAST_THE_GATE
+                    .lock()
+                    .unwrap()
+                    .contains(&post_cid_hook);
+                seen.set(arrived() && !hook_ctx.store.gate_free_for_content(&channel) && !past);
+            }));
+        });
+        let link = plain(
+            &ctx,
+            &member2,
+            BlockKind::KeyLink,
+            key_link(&member, &member2, &chan, None),
+        )
+        .await
+        .expect("the member links its key");
+        assert!(
+            held_unjudged.get(),
+            "the post comes to the gate and waits there, unjudged, while the key link lands"
+        );
+        let linked = ctx.store.get_ingest_record(&link).unwrap().unwrap();
+        let task = started.lock().unwrap().take().expect("the post started");
+        let posted = task.await.unwrap().expect("an open channel takes the post");
+        assert_eq!(posted, post_cid);
+        let posted = ctx.store.get_ingest_record(&posted).unwrap().unwrap();
+        assert!(
+            posted.seq > linked.seq,
+            "judged and ordered after the link: {} then {}",
+            linked.seq,
+            posted.seq
+        );
+        // Content does not wait for content: two posts hold the shared gate
+        // at once, and the second takes it while the first is held.
+        let first = ctx.store.gate_channel(&chan, false).await;
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            ctx.store.gate_channel(&chan, false),
+        )
+        .await
+        .expect("a second shared gate is taken while the first is held");
+        drop((first, second));
+
+        // A post waits at the gate: while a channel change holds it, the
+        // post is not judged, and it lands once the change lets go.
+        let held = ctx.store.gate_channel(&chan, true).await;
+        let waiting = plain(
+            &ctx,
+            &member,
+            BlockKind::TextRender,
+            serde_json::json!({"channel_id": chan, "body": "after"}),
+        );
+        tokio::pin!(waiting);
+        tokio::select! {
+            landed = &mut waiting => panic!("a post went past a held gate: {landed:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(300)) => {}
+        }
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("the post lands once the gate is let go")
+            .expect("an open channel takes the post");
+    }
+
+    /// JEP-0005 rule 7b: one key links to one other key in a channel. Two
+    /// links from the same key, one started while the other is about to land,
+    /// do not both land: a key link holds its channel's gate exclusive from
+    /// its check through its landing, so the second waits, is judged after
+    /// the first, and is refused as already linked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_key_links_from_one_key_racing_land_only_one() {
+        let ctx = test_ctx_allowing(&["channel-create", "member-add", "key-link"]);
+        let (owner, member, first_key, second_key) = (person(), person(), person(), person());
+        let chan = plain(
+            &ctx,
+            &owner,
+            BlockKind::ChannelCreate,
+            serde_json::json!({"slug": "#team"}),
+        )
+        .await
+        .unwrap();
+        plain(
+            &ctx,
+            &owner,
+            BlockKind::MemberAdd,
+            serde_json::json!({"channel_id": chan, "member_did": member.did}),
+        )
+        .await
+        .unwrap();
+
+        // At the first link's landing, the second is started on another
+        // worker and given time to land before the first does, as it would
+        // without the gate.
+        let ctx = std::sync::Arc::new(ctx);
+        let second = signed_parts(
+            &second_key.key,
+            BlockKind::KeyLink,
+            jig_core::EncryptionSuite::Unencrypted,
+            key_link(&member, &second_key, &chan, None),
+        );
+        let second_cid = cid_of(&second);
+        let started: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<_>>>> =
+            std::sync::Arc::default();
+        let (hook_ctx, hook_started) = (ctx.clone(), started.clone());
+        let waited = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen_wait = waited.clone();
+        let mut second = Some(second);
+        super::BEFORE_LANDING.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let Some((m, c, sig)) = second.take() else {
+                    return;
+                };
+                let ctx = hook_ctx.clone();
+                let task = tokio::spawn(async move {
+                    do_ingest(
+                        &ctx,
+                        m,
+                        c,
+                        sig,
+                        IngestSource::LocalClient {
+                            conn_id: 2,
+                            tiers: true,
+                        },
+                    )
+                    .await
+                });
+                *hook_started.lock().unwrap() = Some(task);
+                seen_wait.set(waits_at_gate(&second_cid));
+            }));
+        });
+        plain(
+            &ctx,
+            &first_key,
+            BlockKind::KeyLink,
+            key_link(&member, &first_key, &chan, None),
+        )
+        .await
+        .expect("the first link lands");
+        assert!(
+            waited.get(),
+            "the second link comes to the gate and waits there while the first lands"
+        );
+        let task = started
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the second link started");
+        let refused = task.await.unwrap();
+        assert!(
+            matches!(&refused, Err(IngestError::KeyLinkRefused { detail }) if detail.contains("already linked")),
+            "{refused:?}"
+        );
+    }
+
+    /// #501 against #517's gate: a `member-remove` is judged on the membership
+    /// it reads, then lands as a plain delete. A re-add of the same DID that
+    /// landed between the two would be deleted with the old membership. The
+    /// remove holds the channel's gate exclusive from its check through its
+    /// landing, so the re-add, started while the remove is about to land,
+    /// waits, lands after it, and survives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_remove_racing_a_readd_of_the_same_did_leaves_the_readd() {
+        let ctx = test_ctx_allowing(&["member-add", "member-remove"]);
+        let owner = random_signing_key();
+        let member = random_signing_key();
+        let member_did = did_of(&member);
+        let chan = seed_channel_owned_by(&ctx, "#hello", &did_of(&owner));
+        let local = || IngestSource::LocalClient {
+            conn_id: 1,
+            tiers: true,
+        };
+        let join = |nonce: &str| {
+            build_bundle_parts_with_meta(
+                &member,
+                BlockKind::MemberAdd,
+                &[
+                    ("channel", "#hello"),
+                    ("member_did", &member_did),
+                    ("nonce", nonce),
+                ],
+            )
+        };
+        // In, then out: the remove below is judged on no membership at all.
+        let (m, c, sig) = join("first");
+        let first = do_ingest(&ctx, m, c, sig, local()).await.unwrap();
+        let (m, c, sig) = build_bundle_parts_with_meta(
+            &member,
+            BlockKind::MemberRemove,
+            &[
+                ("channel", "#hello"),
+                ("member_did", &member_did),
+                (crate::authorize_write::ENDS_KEY, &first),
+            ],
+        );
+        do_ingest(&ctx, m, c, sig, local()).await.unwrap();
+        assert!(!ctx.store.is_member("#hello", &member_did).unwrap());
+
+        // The owner's remove of the DID, checked against that. At its landing
+        // the re-add is started on another worker, and given time to land
+        // before the remove does, as it would without the gate.
+        let ctx = std::sync::Arc::new(ctx);
+        let readd = join("again");
+        let readd_cid = cid_of(&readd);
+        let waited = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen_wait = waited.clone();
+        let started: std::sync::Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<_>>>> =
+            std::sync::Arc::default();
+        let (hook_ctx, hook_started, gate_held) = (
+            ctx.clone(),
+            started.clone(),
+            std::rc::Rc::new(std::cell::Cell::new(false)),
+        );
+        let seen_held = gate_held.clone();
+        let channel = chan.clone();
+        super::BEFORE_LANDING.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                seen_held.set(!hook_ctx.store.gate_free_for_content(&channel));
+                let (m, c, sig) = readd;
+                let ctx = hook_ctx.clone();
+                let task = tokio::spawn(async move {
+                    do_ingest(
+                        &ctx,
+                        m,
+                        c,
+                        sig,
+                        IngestSource::LocalClient {
+                            conn_id: 2,
+                            tiers: true,
+                        },
+                    )
+                    .await
+                });
+                *hook_started.lock().unwrap() = Some(task);
+                seen_wait.set(waits_at_gate(&readd_cid));
+            }));
+        });
+        let (m, c, sig) = build_bundle_parts_with_meta(
+            &owner,
+            BlockKind::MemberRemove,
+            &[("channel", "#hello"), ("member_did", &member_did)],
+        );
+        do_ingest(&ctx, m, c, sig, local())
+            .await
+            .expect("the owner's remove lands");
+        assert!(gate_held.get(), "the remove holds the gate at its landing");
+        assert!(
+            waited.get(),
+            "the re-add comes to the gate and waits there while the remove lands"
+        );
+        let task = started.lock().unwrap().take().expect("the re-add started");
+        let again = task
+            .await
+            .unwrap()
+            .expect("the re-add lands after the remove");
+
+        // The re-add is the membership now: the remove did not take it.
+        let held = ctx
+            .store
+            .get_membership_by_id(&chan, &member_did)
+            .unwrap()
+            .expect("the re-added member stays");
+        assert_eq!(held.source_block_cid, again);
     }
 
     /// A key link into a channel another server sequences is that server's
