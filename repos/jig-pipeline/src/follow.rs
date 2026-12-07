@@ -2312,7 +2312,6 @@ mod tests {
     /// mirrors, as a post the server sequenced does. It is marked as not
     /// sequenced here and has no receipt, since the follower executed
     /// nothing. A managed DID that is not a member gets nothing.
-
     #[tokio::test]
     async fn a_carried_post_reaches_a_bridged_members_sink() {
         let mut owner = Owner::new().await;
