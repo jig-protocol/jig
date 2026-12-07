@@ -496,6 +496,10 @@ fn chain_contradiction(
             .proof(record, broke)
             .filter(|p| p.verify().is_ok())
             .map(|p| jig_client::evidence::Proof::Chain(Box::new(p)))
+        // Signed by the owner at positions it sequenced: past a move of the
+        // sequencer to another key, a record is not the owner's to answer
+        // for.
+        && chain.owner_signed(&proof) == Some(true)
     {
         let kept = keep_channel_fork_in(
             pins_path,

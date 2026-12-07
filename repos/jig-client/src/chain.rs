@@ -74,6 +74,18 @@ pub struct ChainHead {
 /// since v0.2.0 that this client checks (JEP-0005 rule 11a).
 pub const REQUEST_FEATURES: &str = "tiers, sequencer-set";
 
+/// Whether `seq` of a channel is one its owner sequenced, `owner` being the
+/// DIDs the owner signs as: no move in `moves` is at or before it, or the
+/// last such move took the channel to one of `owner`. Past a move to another
+/// key (JEP-0005 rule 11a), the owner's records are not the channel's.
+pub fn owner_sequenced(moves: &[HeadMove], owner: &[String], seq: u64) -> bool {
+    moves.iter().rev().find(|m| m.seq <= seq).is_none_or(|m| {
+        owner
+            .iter()
+            .any(|d| jig_pipeline::handshake::same_did(d, &m.sequencer))
+    })
+}
+
 /// One move of a channel's sequencer, as a client keeps it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeadMove {
@@ -703,6 +715,28 @@ impl ChannelChain {
     /// The DID the sequencer signs as now.
     pub fn sequencer(&self) -> &str {
         self.sequencers.last().expect("never empty")
+    }
+
+    /// Whether a fork `proof` of this channel is its owner's, for a channel
+    /// held to its owner ([`Self::across`] with the owner's DIDs): the
+    /// records are signed by one of those DIDs, at positions the owner
+    /// sequenced ([`owner_sequenced`]).
+    pub fn owner_signed(&self, proof: &crate::evidence::Proof) -> Option<bool> {
+        let (signer, seqs): (&str, Vec<u64>) = match proof {
+            crate::evidence::Proof::Chain(p) => (
+                &p.sequencer,
+                p.head.iter().map(|h| h.seq).chain([p.record.seq]).collect(),
+            ),
+            crate::evidence::Proof::Reordered(p) => {
+                (&p.record.sequencer, vec![p.record.seq, p.seen.seq])
+            }
+            _ => return None,
+        };
+        self.position(signer)?;
+        Some(
+            seqs.into_iter()
+                .all(|seq| owner_sequenced(self.moves(), &self.sequencers, seq)),
+        )
     }
 
     /// Where `did` is in [`Self::sequencers`], compared by key.

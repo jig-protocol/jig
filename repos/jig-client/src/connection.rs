@@ -148,6 +148,17 @@ fn report_gap(gaps: &StdMutex<Vec<ChainGap>>, mut gap: ChainGap) {
 /// Another head held ahead of the chain at `head`'s `seq`, with other
 /// contents: both were held to the chain's signers, so the two are its
 /// sequencer's, and the proof. `None` for the same record again.
+/// Who a fork of a carried channel belongs to ([`ChannelFork`]).
+enum OwnerRoute {
+    /// The owner's, at positions it sequenced: stop the channel.
+    Stop(Box<crate::evidence::Proof>),
+    /// Signed by the owner past a move of the channel's sequencer to another
+    /// key: not the channel's records, so dropped.
+    Drop,
+    /// Neither: the server's, as for any other channel.
+    Server,
+}
+
 fn ahead_fork(
     held: &[crate::chain::IngestRecord],
     head: &crate::chain::IngestRecord,
@@ -829,26 +840,55 @@ impl Client {
             };
             // A fork of a carried channel whose records its owner signed:
             // the proof, when it holds on its own against a DID this device
-            // proved the owner signed as. Anything less stays the server's.
+            // proved the owner signed as, at positions the owner sequenced.
+            // Past a move of the channel's sequencer to another key (JEP-0005
+            // rule 11a), the owner's records are not the channel's, so a
+            // conflict there is not the owner's fork. Anything less stays the
+            // server's.
             let owner_fork = |channel_id: &str,
                               proof: Option<&crate::evidence::Proof>|
-             -> Option<Box<crate::evidence::Proof>> {
-                let signers = carried.get(channel_id)?;
-                let proof = proof?;
-                let (signer, holds) = match proof {
-                    crate::evidence::Proof::Chain(p) if p.channel_id == channel_id => {
-                        (&p.sequencer, p.verify().is_ok())
-                    }
-                    crate::evidence::Proof::Reordered(p) if p.record.channel_id == channel_id => {
-                        (&p.record.sequencer, p.verify().is_ok())
-                    }
-                    _ => return None,
+             -> OwnerRoute {
+                let (Some(signers), Some(proof)) = (carried.get(channel_id), proof) else {
+                    return OwnerRoute::Server;
                 };
-                (holds
-                    && signers
+                let (signer, holds, seqs) = match proof {
+                    crate::evidence::Proof::Chain(p) if p.channel_id == channel_id => (
+                        &p.sequencer,
+                        p.verify().is_ok(),
+                        p.head.iter().map(|h| h.seq).chain([p.record.seq]).collect(),
+                    ),
+                    crate::evidence::Proof::Reordered(p) if p.record.channel_id == channel_id => (
+                        &p.record.sequencer,
+                        p.verify().is_ok(),
+                        vec![p.record.seq, p.seen.seq],
+                    ),
+                    _ => return OwnerRoute::Server,
+                };
+                let owners = |did: &str| {
+                    signers
                         .iter()
-                        .any(|s| jig_pipeline::handshake::same_did(s, signer)))
-                .then(|| Box::new(proof.clone()))
+                        .any(|s| jig_pipeline::handshake::same_did(s, did))
+                };
+                let held_moves = lock_chains(&chains_for_reader)
+                    .get(channel_id)
+                    .map(|c| c.moves().to_vec())
+                    .or_else(|| moves.get(channel_id).cloned())
+                    .unwrap_or_default();
+                if !(holds && owners(signer)) {
+                    return OwnerRoute::Server;
+                }
+                if seqs
+                    .into_iter()
+                    .all(|seq| crate::chain::owner_sequenced(&held_moves, signers, seq))
+                {
+                    OwnerRoute::Stop(Box::new(proof.clone()))
+                } else {
+                    tracing::info!(
+                        channel = %channel_id,
+                        "dropping the owner's records past a move of the channel's sequencer"
+                    );
+                    OwnerRoute::Drop
+                }
             };
             // Stop the channel in this session and tell the hook: its chain,
             // its subscription and anything held for it go, and its blocks
@@ -1040,19 +1080,21 @@ impl Client {
                                 });
                                 if let Some((code, reason, proof)) = seen_break {
                                     drop(chains);
-                                    if let Some(proof) =
-                                        owner_fork(&record.channel_id, Some(&proof))
-                                    {
-                                        heads_waiting.remove(&record.channel_id);
-                                        heads_ahead.remove(&record.channel_id);
-                                        stop_channel(ChannelFork {
-                                            channel_id: record.channel_id.clone(),
-                                            code,
-                                            reason,
-                                            evidence: vec![text.to_string()],
-                                            proof,
-                                        });
-                                        continue;
+                                    match owner_fork(&record.channel_id, Some(&proof)) {
+                                        OwnerRoute::Stop(proof) => {
+                                            heads_waiting.remove(&record.channel_id);
+                                            heads_ahead.remove(&record.channel_id);
+                                            stop_channel(ChannelFork {
+                                                channel_id: record.channel_id.clone(),
+                                                code,
+                                                reason,
+                                                evidence: vec![text.to_string()],
+                                                proof,
+                                            });
+                                            continue;
+                                        }
+                                        OwnerRoute::Drop => continue,
+                                        OwnerRoute::Server => {}
                                     }
                                     contradict_with(code, reason, &text, Some(Box::new(proof)));
                                     break;
@@ -1101,19 +1143,21 @@ impl Client {
                                          sequencer, and not the one this session verified",
                                         record.channel_id
                                     );
-                                    if let Some(proof) =
-                                        owner_fork(&record.channel_id, Some(&proof))
-                                    {
-                                        heads_waiting.remove(&record.channel_id);
-                                        heads_ahead.remove(&record.channel_id);
-                                        stop_channel(ChannelFork {
-                                            channel_id: record.channel_id.clone(),
-                                            code: "chain-seen-forked",
-                                            reason,
-                                            evidence: vec![text.to_string()],
-                                            proof,
-                                        });
-                                        continue;
+                                    match owner_fork(&record.channel_id, Some(&proof)) {
+                                        OwnerRoute::Stop(proof) => {
+                                            heads_waiting.remove(&record.channel_id);
+                                            heads_ahead.remove(&record.channel_id);
+                                            stop_channel(ChannelFork {
+                                                channel_id: record.channel_id.clone(),
+                                                code: "chain-seen-forked",
+                                                reason,
+                                                evidence: vec![text.to_string()],
+                                                proof,
+                                            });
+                                            continue;
+                                        }
+                                        OwnerRoute::Drop => continue,
+                                        OwnerRoute::Server => {}
                                     }
                                     contradict_with(
                                         "chain-seen-forked",
@@ -1156,19 +1200,21 @@ impl Client {
                                         drop(chains);
                                         let reason =
                                             format!("the channel's history broke: {chain_break}");
-                                        if let Some(owned) =
-                                            owner_fork(&record.channel_id, proof.as_deref())
-                                        {
-                                            heads_waiting.remove(&record.channel_id);
-                                            heads_ahead.remove(&record.channel_id);
-                                            stop_channel(ChannelFork {
-                                                channel_id: record.channel_id.clone(),
-                                                code: chain_break.code(),
-                                                reason,
-                                                evidence: vec![text.to_string()],
-                                                proof: owned,
-                                            });
-                                            continue;
+                                        match owner_fork(&record.channel_id, proof.as_deref()) {
+                                            OwnerRoute::Stop(owned) => {
+                                                heads_waiting.remove(&record.channel_id);
+                                                heads_ahead.remove(&record.channel_id);
+                                                stop_channel(ChannelFork {
+                                                    channel_id: record.channel_id.clone(),
+                                                    code: chain_break.code(),
+                                                    reason,
+                                                    evidence: vec![text.to_string()],
+                                                    proof: owned,
+                                                });
+                                                continue;
+                                            }
+                                            OwnerRoute::Drop => continue,
+                                            OwnerRoute::Server => {}
                                         }
                                         contradict_with(chain_break.code(), reason, &text, proof);
                                         break;
@@ -1310,17 +1356,21 @@ impl Client {
                                          its sequencer, and not the one this session verified",
                                         record.seq
                                     );
-                                    if let Some(proof) = owner_fork(&channel_id, Some(&proof)) {
-                                        heads_waiting.remove(&channel_id);
-                                        heads_ahead.remove(&channel_id);
-                                        stop_channel(ChannelFork {
-                                            channel_id,
-                                            code: "chain-seen-forked",
-                                            reason,
-                                            evidence: vec![text.to_string()],
-                                            proof,
-                                        });
-                                        continue;
+                                    match owner_fork(&channel_id, Some(&proof)) {
+                                        OwnerRoute::Stop(proof) => {
+                                            heads_waiting.remove(&channel_id);
+                                            heads_ahead.remove(&channel_id);
+                                            stop_channel(ChannelFork {
+                                                channel_id,
+                                                code: "chain-seen-forked",
+                                                reason,
+                                                evidence: vec![text.to_string()],
+                                                proof,
+                                            });
+                                            continue;
+                                        }
+                                        OwnerRoute::Drop => continue,
+                                        OwnerRoute::Server => {}
                                     }
                                     contradict_with(
                                         "chain-seen-forked",
@@ -1339,13 +1389,30 @@ impl Client {
                                         .get(&channel_id)
                                         .and_then(|held| ahead_fork(held, &record))
                                     {
+                                        let reason = format!(
+                                            "two heads of channel {channel_id} are record {} \
+                                             signed by its sequencer, with other contents",
+                                            record.seq
+                                        );
+                                        match owner_fork(&channel_id, Some(&proof)) {
+                                            OwnerRoute::Stop(proof) => {
+                                                heads_waiting.remove(&channel_id);
+                                                heads_ahead.remove(&channel_id);
+                                                stop_channel(ChannelFork {
+                                                    channel_id,
+                                                    code: "chain-seen-forked",
+                                                    reason,
+                                                    evidence: vec![text.to_string()],
+                                                    proof,
+                                                });
+                                                continue;
+                                            }
+                                            OwnerRoute::Drop => continue,
+                                            OwnerRoute::Server => {}
+                                        }
                                         contradict_with(
                                             "chain-seen-forked",
-                                            format!(
-                                                "two heads of channel {channel_id} are record {} \
-                                                 signed by its sequencer, with other contents",
-                                                record.seq
-                                            ),
+                                            reason,
                                             &text,
                                             Some(proof),
                                         );
@@ -3554,6 +3621,122 @@ mod tests {
             "nothing is kept against the owner"
         );
         assert!(!client.stopped_channels().contains(&carried_id));
+    }
+
+    /// The owner's fork stops a carried channel only at positions the owner
+    /// sequenced. Two heads the owner signed at one `seq` ahead of the
+    /// chain stop the channel while the owner orders it; once the channel
+    /// moved to the carrier (JEP-0005 rule 11a) before that `seq`, the same
+    /// two heads are the owner's records past the move: dropped, with no
+    /// stop, nothing kept against the owner and nothing against the carrier,
+    /// and the carrier's records still read.
+    #[tokio::test]
+    async fn an_owner_fork_past_a_move_away_from_the_owner_is_dropped() {
+        use base64::Engine as _;
+        let (carrier, owner) = (test_signing_key(), test_signing_key());
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let carried_id = crate::chain::label_cid("bafyCreate");
+        let blocks = bundles(7);
+        let cid = |i: usize| blocks[i].1.as_str();
+        // The owner's two histories, which part at record 5.
+        let ours = records_in(
+            &owner,
+            &carried_id,
+            &[cid(0), cid(1), cid(2), cid(3), cid(4), cid(5)],
+        );
+        let other = records_in(
+            &owner,
+            &carried_id,
+            &[cid(0), cid(1), cid(2), cid(3), cid(4), cid(6)],
+        );
+        // The carrier's records from 2 on, after the owner's 0 and 1.
+        let carriers: Vec<_> = (2..4u64)
+            .scan(ours[1].hash(), |prev, seq| {
+                let r = jig_pipeline::ingest_record::RecordSigner {
+                    channel_id: carried_id.clone(),
+                    key: &carrier,
+                    ingest_wall_ms: seq,
+                    ingest_logical: 0,
+                }
+                .sign(seq, cid(seq as usize), *prev)
+                .unwrap();
+                *prev = r.hash();
+                Some(r)
+            })
+            .collect();
+        let head = |r: &jig_pipeline::ingest_record::IngestRecord| {
+            serde_json::to_string(&Envelope::new(Frame::Head {
+                channel_id: r.channel_id.clone(),
+                record_b64: base64::engine::general_purpose::STANDARD
+                    .encode(r.cose_bytes().unwrap()),
+            }))
+            .unwrap()
+        };
+
+        for moved in [false, true] {
+            let mut frames = vec![
+                block_frame(&ours[0], &blocks[0].0),
+                block_frame(&ours[1], &blocks[1].0),
+            ];
+            let (second, third) = if moved {
+                (&carriers[0], &carriers[1])
+            } else {
+                (&ours[2], &ours[3])
+            };
+            frames.push(block_frame(second, &blocks[2].0));
+            frames.push(head(&ours[5]));
+            frames.push(head(&other[5]));
+            frames.push(block_frame(third, &blocks[3].0));
+            let (url, close_code) =
+                start_scripted_server_granting(carrier.clone(), frames, true).await;
+            let forks: Arc<StdMutex<Vec<ChannelFork>>> = Arc::default();
+            let forks_by_hook = forks.clone();
+            let moves = if moved {
+                HashMap::from([(
+                    carried_id.clone(),
+                    vec![crate::chain::HeadMove {
+                        seq: 2,
+                        sequencer: did(&carrier),
+                    }],
+                )])
+            } else {
+                HashMap::new()
+            };
+            let options = ConnectOptions {
+                carried: HashMap::from([(carried_id.clone(), vec![did(&owner)])]),
+                moves,
+                on_channel_fork: Some(Arc::new(move |f: &ChannelFork| {
+                    forks_by_hook.lock().unwrap().push(f.clone());
+                })),
+                ..ConnectOptions::default()
+            };
+            let client = Client::connect_with_options(&url, test_identity(), options)
+                .await
+                .unwrap();
+            let mut stream = client.subscribe_channel(&carried_id).await.unwrap();
+            let mut got = Vec::new();
+            while let Ok(Some(d)) =
+                tokio::time::timeout(Duration::from_secs(2), stream.next()).await
+            {
+                got.push(d.ingest.unwrap().seq);
+            }
+            assert!(client.contradiction().is_none(), "moved={moved}");
+            assert_eq!(*close_code.lock().unwrap(), None, "moved={moved}");
+            let forks = forks.lock().unwrap().clone();
+            if moved {
+                assert_eq!(got, vec![0, 1, 2, 3], "the carrier's records still read");
+                assert!(forks.is_empty(), "nothing is kept against the owner");
+                assert!(!stream.channel_stopped());
+                assert!(!client.stopped_channels().contains(&carried_id));
+            } else {
+                assert_eq!(got, vec![0, 1, 2]);
+                assert_eq!(forks.len(), 1);
+                assert!(stream.channel_stopped());
+                assert!(client.stopped_channels().contains(&carried_id));
+            }
+        }
     }
 
     /// A channel stopped on this device before the connection: its blocks
