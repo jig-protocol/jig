@@ -2947,6 +2947,51 @@ mod tests {
         .await;
     }
 
+    /// A move that arrives while the old sequencer cannot read the channel
+    /// is taken as a move, tried again, and not as a follower's frame.
+    #[tokio::test]
+    async fn a_move_the_old_sequencer_cannot_look_up_is_taken_again() {
+        let p = pair(OfferPolicy::Accept).await;
+        let channel = p.shared(1).await;
+        p.follows.stream.pull_all();
+        p.caught_up(&channel).await;
+        let new = p.follower.server_did.to_did_jig_string();
+        let (status, body) = ask_move_accept(&p.follower, &channel, &p.user, &new).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let moved: MoveAcceptBody = serde_json::from_value(body).unwrap();
+        let set = jig_core::sequencer_move::SequencerSet {
+            channel_id: channel.clone(),
+            sequencer: moved.sequencer.clone(),
+            head: jig_core::sequencer_move::CitedHead {
+                seq: moved.head_seq,
+                hash: hex::decode(&moved.head_hash).unwrap().try_into().unwrap(),
+            },
+            accept: ContractAccept::from_envelope(
+                &base64::engine::general_purpose::STANDARD
+                    .decode(&moved.accept)
+                    .unwrap(),
+            )
+            .unwrap(),
+            reinstalls: vec![],
+        };
+        // The old sequencer's channel lookup fails while the move arrives.
+        let old = &p.owner.ingest_ctx.store;
+        old.execute_for_tests("ALTER TABLE channels RENAME TO channels_away;")
+            .unwrap();
+        let meta = serde_json::Value::Object(set.to_metadata().into_iter().collect());
+        post(&p.follower, &p.user, BlockKind::SequencerSet, meta)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(old.channel_moves(&channel).unwrap().is_empty());
+        old.execute_for_tests("ALTER TABLE channels_away RENAME TO channels;")
+            .unwrap();
+        eventually("the move at the old sequencer", || {
+            (!old.channel_moves(&channel).unwrap().is_empty()).then_some(())
+        })
+        .await;
+    }
+
     /// A move reaches the servers that were away when it landed (JEP-0005
     /// rule 11a), without the decider sending it again while they are away:
     /// the sequencer it moved from on each new connection, and a follower
