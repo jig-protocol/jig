@@ -2277,11 +2277,6 @@ mod tests {
         rx
     }
 
-    /// #454: a carried post reaches the bridge sink of a member the follower
-    /// mirrors, as a post the server sequenced does. It is marked as not
-    /// sequenced here and has no receipt, since the follower executed
-    /// nothing. A managed DID that is not a member gets nothing.
-
     /// A server that missed its move away from a channel is sent that move
     /// even after the channel moved on again, and nothing once it moved back.
     #[test]
@@ -2312,6 +2307,12 @@ mod tests {
         store.record_move_for_tests("ch", &mv(7, a, c)).unwrap();
         assert!(store.moves_away_from(a).unwrap().is_empty(), "moved back");
     }
+
+    /// #454: a carried post reaches the bridge sink of a member the follower
+    /// mirrors, as a post the server sequenced does. It is marked as not
+    /// sequenced here and has no receipt, since the follower executed
+    /// nothing. A managed DID that is not a member gets nothing.
+
     #[tokio::test]
     async fn a_carried_post_reaches_a_bridged_members_sink() {
         let mut owner = Owner::new().await;
