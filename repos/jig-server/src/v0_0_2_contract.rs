@@ -4760,6 +4760,42 @@ mod tests {
         );
     }
 
+    /// A channel stopped at a fork (JEP-0005 rule 14) takes nothing for a
+    /// kept move either (rule 11a): its new sequencer is asked for nothing,
+    /// and the move stays kept.
+    #[tokio::test]
+    async fn a_channel_stopped_at_a_fork_takes_nothing_for_a_kept_move() {
+        let p = pair(OfferPolicy::Accept).await;
+        let channel = p.shared(1).await;
+        let head = p.caught_up(&channel).await;
+        // The new sequencer is a configured peer, so a pull would reach it.
+        let (out, mut rx) = PeerSender::new(p.owner.server_did.clone());
+        let _registration = p.follower.peers.register(out);
+        let store = &p.follower.ingest_ctx.store;
+        store
+            .execute_for_tests(&format!(
+                "INSERT INTO pending_moves (channel_id, seq, sequencer, manifest, code, sig, record)
+                 VALUES ('{channel}', {}, '{}', x'00', x'00', x'00', x'00');
+                 INSERT INTO chain_evidence (channel_id, seq, held, offered, found_at)
+                 VALUES ('{channel}', {head}, x'01', x'02', 0);",
+                head + 1,
+                p.owner.server_did.to_did_jig_string()
+            ))
+            .unwrap();
+        sent(&mut rx);
+        p.follows.stream.pull_all();
+        assert!(
+            !sent(&mut rx)
+                .iter()
+                .any(|(k, _)| k == crate::v0_0_2_stream::RECORDS_FROM_FRAME),
+            "a stopped channel asks no sequencer for records"
+        );
+        assert!(
+            store.pending_move(&channel).unwrap().is_some(),
+            "still kept"
+        );
+    }
+
     #[tokio::test]
     async fn only_the_connections_peer_sequences_what_it_streams() {
         let p = pair(OfferPolicy::Accept).await;
