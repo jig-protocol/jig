@@ -1100,10 +1100,12 @@ impl Contracts {
         // accepted without its operator; a wider one, or any later offer from
         // the new sequencer, waits as any offer does (DJ 2026-11-26).
         if let Some(earlier) = reoffer {
-            return Ok(if earlier.first && offer.grant.within(earlier.grant) {
+            return Ok(if !earlier.first {
+                policy
+            } else if offer.grant.within(earlier.grant) {
                 OfferPolicy::Accept
             } else {
-                policy
+                OfferPolicy::Hold
             });
         }
         // A channel of this server's own under the offered id: it cannot
@@ -1218,12 +1220,19 @@ impl Contracts {
             self.attested(),
             Vec::new(),
         );
-        self.store().move_contract_offer(
+        // Moved by something else meanwhile (an operator's decision): no
+        // accept is sent, and nothing is set aside.
+        if !self.store().move_contract_offer(
             &offer.offer_id,
             from,
             OfferState::Accepted,
             Some(&accept.envelope),
-        )?;
+        )? {
+            anyhow::bail!(
+                "offer {} changed while it was accepted",
+                hex(&offer.offer_id)
+            );
+        }
         quarantine_relayed_copy(self.store(), &offer.channel_id.to_string());
         Ok(accept.envelope)
     }
@@ -2446,6 +2455,29 @@ mod tests {
         assert!(error.contains("is accepted"), "answered once: {error}");
     }
 
+    /// An offer the operator moved on while it was being accepted (a
+    /// re-offer read as held, then refused) gets no accept: the accept is
+    /// sent only when the offer itself moves to accepted.
+    #[tokio::test]
+    async fn an_offer_moved_meanwhile_is_not_accepted() {
+        let p = pair(OfferPolicy::Hold).await;
+        let channel = p.channel().await;
+        p.share(&channel, "read").await;
+        let held = eventually("a held offer", || {
+            p.offers(Side::Follower, &channel, OfferState::Held).pop()
+        })
+        .await;
+        p.decide(Operation::Refuse(hex(&held.offer_id))).unwrap();
+        let offer = ContractOffer::from_envelope(&held.offer).unwrap();
+        assert!(p.follows.accept(&offer, OfferState::Held).is_err());
+        assert_eq!(
+            p.offers(Side::Follower, &channel, OfferState::Refusing)
+                .len(),
+            1,
+            "still the operator's refusal"
+        );
+    }
+
     #[tokio::test]
     async fn an_operator_refusal_is_recorded_by_the_owner() {
         let p = pair(OfferPolicy::Hold).await;
@@ -2760,14 +2792,34 @@ mod tests {
     async fn records_from_a_peer_that_is_not_configured_land_nothing() {
         let p = pair(OfferPolicy::Accept).await;
         let channel = p.shared(1).await;
-        let owners = Contracts::new(&p.owner);
-        let records = owners.stream.records_from(&channel, 0).unwrap().unwrap();
-        let stranger =
-            Did::from_ed25519_pubkey(SigningKey::from_bytes(&[91; 32]).verifying_key().as_bytes());
-        p.follows.stream.land(&stranger, records.clone()).await;
-        assert_eq!(Pair::head(&p.follower, &channel), None);
+        // Caught up, then the link cut, so nothing else lands meanwhile.
+        let head = p.caught_up(&channel).await;
+        p.dial.abort();
+        eventually("the link down", || {
+            p.follower
+                .peers
+                .sender_for(&p.owner.server_did)
+                .is_none()
+                .then_some(())
+        })
+        .await;
+        p.text(&channel, "past the head").await;
+        let records = Contracts::new(&p.owner)
+            .stream
+            .records_from(&channel, head + 1)
+            .unwrap()
+            .unwrap();
+        // The owner's own records, which pass every other check, from a
+        // follower whose operator no longer lists the owner.
+        let mut unlisted = (*p.follower).clone();
+        unlisted.config.federation.peers.clear();
+        Contracts::new(&unlisted)
+            .stream
+            .land(&p.owner.server_did, records.clone())
+            .await;
+        assert_eq!(Pair::head(&p.follower, &channel), Some(head));
         p.follows.stream.land(&p.owner.server_did, records).await;
-        assert!(Pair::head(&p.follower, &channel).is_some());
+        assert_eq!(Pair::head(&p.follower, &channel), Some(head + 1));
     }
 
     /// A whole move between two servers (JEP-0005 rule 11a): the owner asks
@@ -3051,103 +3103,101 @@ mod tests {
     /// any other: the creation block names another server.
     #[tokio::test]
     async fn a_follower_accepts_a_reoffer_of_the_same_grant_or_less() {
-        let (old, new) = (
-            SigningKey::from_bytes(&[3; 32]),
-            SigningKey::from_bytes(&[6; 32]),
-        );
-        let state = state_with(
-            vec![peer("ws://127.0.0.1:1", did_of(&new), OfferPolicy::Hold)],
-            &[],
-        );
-        crate::v0_0_2_manifest_log::publish(&Arc::new(state.clone()))
-            .await
-            .unwrap();
-        let contracts = Contracts::new(&state);
-        let store = &state.ingest_ctx.store;
-        let created = creation(&old, serde_json::json!({}));
-        let channel = created.1.to_string();
-        let offer_with = |key: &SigningKey, grant: Grant| {
-            ContractOffer::sign(
-                key,
-                &state.server_did.to_did_jig_string(),
-                created.1,
-                grant,
-                created.0.clone(),
-                b"head".to_vec(),
-                ManifestRef {
-                    cid: created.1,
-                    seq: 0,
-                },
-                vec![],
-            )
-        };
-        // The share this server held with the old sequencer.
-        let held = offer_with(&old, Grant::Write);
-        store
-            .put_contract_offer(&StoredOffer {
-                offer_id: held.offer_id,
-                channel_id: channel.clone(),
-                side: Side::Follower,
-                peer_did: did_of(&old),
-                grant: Grant::Write,
-                state: OfferState::Accepted,
-                offer: held.envelope.clone(),
-                answer: None,
-                share_cid: None,
-            })
-            .unwrap();
-
-        // Before the move: the creation block names another server.
-        assert_eq!(
-            contracts.judge(&offer_with(&new, Grant::Read)),
-            Err(RefuseCode::PolicyRefused)
-        );
-        store
-            .record_move_for_tests(
-                &channel,
-                &jig_pipeline::follow::ChannelMove {
-                    seq: 4,
-                    sequencer: did_of(&new),
-                    previous: did_of(&old),
-                    block_cid: "bafkmove".to_string(),
-                },
-            )
-            .unwrap();
-        for (grant, expected) in [
-            (Grant::Read, OfferPolicy::Accept),
-            (Grant::Write, OfferPolicy::Accept),
-            (Grant::Member, OfferPolicy::Hold),
-        ] {
-            assert_eq!(
-                contracts.judge(&offer_with(&new, grant)),
-                Ok(expected),
-                "{grant:?}"
+        // A wider first re-offer is held whatever the peer's policy; a later
+        // offer from the new sequencer follows it.
+        for policy in [OfferPolicy::Hold, OfferPolicy::Accept] {
+            let (old, new) = (
+                SigningKey::from_bytes(&[3; 32]),
+                SigningKey::from_bytes(&[6; 32]),
             );
-        }
-        // A server the channel did not move to.
-        let third = SigningKey::from_bytes(&[8; 32]);
-        assert!(contracts.judge(&offer_with(&third, Grant::Read)).is_err());
+            let state = state_with(vec![peer("ws://127.0.0.1:1", did_of(&new), policy)], &[]);
+            crate::v0_0_2_manifest_log::publish(&Arc::new(state.clone()))
+                .await
+                .unwrap();
+            let contracts = Contracts::new(&state);
+            let store = &state.ingest_ctx.store;
+            let created = creation(&old, serde_json::json!({}));
+            let channel = created.1.to_string();
+            let offer_with = |key: &SigningKey, grant: Grant| {
+                ContractOffer::sign(
+                    key,
+                    &state.server_did.to_did_jig_string(),
+                    created.1,
+                    grant,
+                    created.0.clone(),
+                    b"head".to_vec(),
+                    ManifestRef {
+                        cid: created.1,
+                        seq: 0,
+                    },
+                    vec![],
+                )
+            };
+            // The share this server held with the old sequencer.
+            let held = offer_with(&old, Grant::Write);
+            store
+                .put_contract_offer(&StoredOffer {
+                    offer_id: held.offer_id,
+                    channel_id: channel.clone(),
+                    side: Side::Follower,
+                    peer_did: did_of(&old),
+                    grant: Grant::Write,
+                    state: OfferState::Accepted,
+                    offer: held.envelope.clone(),
+                    answer: None,
+                    share_cid: None,
+                })
+                .unwrap();
 
-        // Once this server holds a share with the new sequencer, a later
-        // offer from it is a change of that share: its operator decides it.
-        let reoffered = offer_with(&new, Grant::Write);
-        store
-            .put_contract_offer(&StoredOffer {
-                offer_id: reoffered.offer_id,
-                channel_id: channel.clone(),
-                side: Side::Follower,
-                peer_did: did_of(&new),
-                grant: Grant::Write,
-                state: OfferState::Accepted,
-                offer: reoffered.envelope.clone(),
-                answer: None,
-                share_cid: None,
-            })
-            .unwrap();
-        assert_eq!(
-            contracts.judge(&offer_with(&new, Grant::Read)),
-            Ok(OfferPolicy::Hold)
-        );
+            // Before the move: the creation block names another server.
+            assert_eq!(
+                contracts.judge(&offer_with(&new, Grant::Read)),
+                Err(RefuseCode::PolicyRefused)
+            );
+            store
+                .record_move_for_tests(
+                    &channel,
+                    &jig_pipeline::follow::ChannelMove {
+                        seq: 4,
+                        sequencer: did_of(&new),
+                        previous: did_of(&old),
+                        block_cid: "bafkmove".to_string(),
+                    },
+                )
+                .unwrap();
+            for (grant, expected) in [
+                (Grant::Read, OfferPolicy::Accept),
+                (Grant::Write, OfferPolicy::Accept),
+                (Grant::Member, OfferPolicy::Hold),
+            ] {
+                assert_eq!(
+                    contracts.judge(&offer_with(&new, grant)),
+                    Ok(expected),
+                    "{grant:?}"
+                );
+            }
+            // A server the channel did not move to.
+            let third = SigningKey::from_bytes(&[8; 32]);
+            assert!(contracts.judge(&offer_with(&third, Grant::Read)).is_err());
+
+            // Once this server holds a share with the new sequencer, a later
+            // offer from it is a change of that share: its operator decides it.
+            let reoffered = offer_with(&new, Grant::Write);
+            store
+                .put_contract_offer(&StoredOffer {
+                    offer_id: reoffered.offer_id,
+                    channel_id: channel.clone(),
+                    side: Side::Follower,
+                    peer_did: did_of(&new),
+                    grant: Grant::Write,
+                    state: OfferState::Accepted,
+                    offer: reoffered.envelope.clone(),
+                    answer: None,
+                    share_cid: None,
+                })
+                .unwrap();
+            assert_eq!(contracts.judge(&offer_with(&new, Grant::Read)), Ok(policy));
+        }
     }
 
     /// A follower that was away while a channel it carries moved gets the
