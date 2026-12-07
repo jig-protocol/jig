@@ -82,7 +82,8 @@ unknown-git = "deny"
 # Each entry carries the crate it suppresses and why it is acceptable today.
 #
 # Last audited against the graph: 2026-12-07 (wasmtime 51.0.0 -> 51.0.1 for
-# RUSTSEC-2026-0633/0634/0636-0643/0645/0646/0648); before that, 2026-10-11
+# RUSTSEC-2026-0633/0634/0636-0643/0645/0646/0648; serde_json 1.0.154 ->
+# 1.0.157 for RUSTSEC-2026-0649); before that, 2026-10-11
 # (jig-mls / openmls 0.9 added;
 # one build-time unmaintained entry, RUSTSEC-2026-0173); before that, 2026-10-05 (post wasmtime 47.0.4 -> 48.0.5
 # for RUSTSEC-2026-0314/0315/0316 and 0321-0327, and rustls 0.23.31 -> 0.23.45+
