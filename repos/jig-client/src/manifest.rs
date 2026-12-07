@@ -611,6 +611,7 @@ mod tests {
                     sig: published.2.clone(),
                     record: published.3.clone(),
                 }),
+                key_links: Vec::new(),
             };
         let (_, said) = signed_welcome(&server, None);
         let mut other = said.clone();
