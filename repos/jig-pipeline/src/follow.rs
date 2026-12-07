@@ -559,18 +559,18 @@ impl SqliteStore {
         Ok(rows)
     }
 
-    /// The channels whose newest move moved them away from `previous`, each
-    /// with that move (JEP-0005 rule 11a): what a server that missed its moves
-    /// is sent when it connects.
+    /// The channels moved away from `previous` and not back to it since, each
+    /// with the newest such move (JEP-0005 rule 11a): what a server that
+    /// missed its moves is sent when it connects. A channel that moved on
+    /// again after leaving `previous` still has the move `previous` missed.
     pub fn moves_away_from(
         &self,
         previous: &str,
     ) -> crate::persist::Result<Vec<(String, ChannelMove)>> {
         let conn = self.conn.lock().expect("poisoned");
         let mut stmt = conn.prepare(
-            "SELECT m.channel_id, m.seq, m.sequencer, m.previous, m.block_cid
-               FROM channel_moves m
-              WHERE m.seq = (SELECT MAX(seq) FROM channel_moves WHERE channel_id = m.channel_id)",
+            "SELECT channel_id, seq, sequencer, previous, block_cid
+               FROM channel_moves ORDER BY channel_id, seq",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -585,9 +585,20 @@ impl SqliteStore {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows
+        let mut away: std::collections::BTreeMap<String, Option<ChannelMove>> =
+            std::collections::BTreeMap::new();
+        for (channel_id, m) in rows {
+            let slot = away.entry(channel_id).or_default();
+            if crate::handshake::same_did(&m.previous, previous) {
+                *slot = Some(m);
+            } else if crate::handshake::same_did(&m.sequencer, previous) {
+                // Moved back: `previous` sequences it again.
+                *slot = None;
+            }
+        }
+        Ok(away
             .into_iter()
-            .filter(|(_, m)| crate::handshake::same_did(&m.previous, previous))
+            .filter_map(|(channel_id, m)| Some((channel_id, m?)))
             .collect())
     }
 
@@ -1163,18 +1174,42 @@ pub fn record_moved_away(
         ))?;
     let past = store.chain_head_seq(&chan.id)?.unwrap_or(cited.seq) - cited.seq;
     {
+        // The move and the channel's new sequencer commit together: a
+        // reader never sees one without the other.
         let conn = store.conn.lock().expect("poisoned");
-        conn.execute(
-            "INSERT OR IGNORE INTO channel_moves (channel_id, seq, sequencer, previous, block_cid)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![chan.id, record.seq as i64, set.sequencer, me, block_cid],
-        )
-        .map_err(crate::persist::PersistError::from)?;
-        conn.execute(
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(crate::persist::PersistError::from)?;
+        // Checked again under the lock: another move taken since the check
+        // above, or this one taken before, changes nothing here.
+        let now: String = tx
+            .query_row(
+                "SELECT sequencer_did FROM channels WHERE id = ?1",
+                params![chan.id],
+                |r| r.get(0),
+            )
+            .map_err(crate::persist::PersistError::from)?;
+        if !crate::handshake::same_did(&now, me) {
+            return Err(FollowError::Mismatch("the channel moved meanwhile"));
+        }
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO channel_moves (channel_id, seq, sequencer, previous, block_cid)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![chan.id, record.seq as i64, set.sequencer, me, block_cid],
+            )
+            .map_err(crate::persist::PersistError::from)?;
+        if inserted == 0 {
+            return Err(FollowError::Mismatch(
+                "a move at this seq was taken already",
+            ));
+        }
+        tx.execute(
             "UPDATE channels SET sequencer_did = ?1 WHERE id = ?2",
             params![set.sequencer, chan.id],
         )
         .map_err(crate::persist::PersistError::from)?;
+        tx.commit().map_err(crate::persist::PersistError::from)?;
     }
     Ok(past)
 }
@@ -2297,6 +2332,37 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         follower.fanout.register_bridge_did(managed.to_string(), tx);
         rx
+    }
+
+    /// A server that missed its move away from a channel is sent that move
+    /// even after the channel moved on again, and nothing once it moved back.
+    #[test]
+    fn a_server_gets_the_move_away_it_missed_after_later_moves() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mv = |seq, sequencer: &str, previous: &str| ChannelMove {
+            seq,
+            sequencer: sequencer.to_string(),
+            previous: previous.to_string(),
+            block_cid: format!("bafk{seq}"),
+        };
+        let did = |n: u8| jig_core::Did::from_ed25519_pubkey(&[n; 32]).to_did_jig_string();
+        let (a, b, c) = (&did(1), &did(2), &did(3));
+        store.record_move_for_tests("ch", &mv(3, b, a)).unwrap();
+        assert_eq!(
+            store.moves_away_from(a).unwrap(),
+            vec![("ch".to_string(), mv(3, b, a))]
+        );
+        store.record_move_for_tests("ch", &mv(5, c, b)).unwrap();
+        assert_eq!(
+            store.moves_away_from(a).unwrap(),
+            vec![("ch".to_string(), mv(3, b, a))]
+        );
+        assert_eq!(
+            store.moves_away_from(b).unwrap(),
+            vec![("ch".to_string(), mv(5, c, b))]
+        );
+        store.record_move_for_tests("ch", &mv(7, a, c)).unwrap();
+        assert!(store.moves_away_from(a).unwrap().is_empty(), "moved back");
     }
 
     /// #454: a carried post reaches the bridge sink of a member the follower

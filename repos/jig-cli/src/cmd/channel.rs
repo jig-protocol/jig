@@ -1113,6 +1113,9 @@ pub async fn move_channel(
     };
     old_sequencer_allows_the_move(&old, kinds.as_deref(), old_sequencer_unreachable)?;
 
+    // A destination that asks unknown DIDs for proof of work asks the owner
+    // too, before it answers for a move.
+    crate::cmd::admission::ensure_for(&to, &identity).await?;
     let base = crate::cmd::channel::base_http_url(&to);
     let http = crate::cmd::trust::http(&to, std::time::Duration::from_secs(15)).await?;
     let url = format!("{base}/api/v1/channels/{channel_id}/move-accept");
