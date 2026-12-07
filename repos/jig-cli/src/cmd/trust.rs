@@ -1517,9 +1517,17 @@ mod tests {
         // The history verified under the earlier key, then the server's move.
         let dir = tempfile::tempdir().unwrap();
         let path = pinned(dir.path(), &earlier, Some(&r0));
-        check_chain_in(&path, &who, None, SERVER, "#ops", &[r1.clone(), r2.clone()])
-            .await
-            .unwrap();
+        check_chain_in(
+            &path,
+            &who,
+            None,
+            SERVER,
+            "#ops",
+            &[r1.clone(), r2.clone()],
+            &DeliveredBundles::new(),
+        )
+        .await
+        .unwrap();
         let link = base64::engine::general_purpose::STANDARD.encode(
             SignedKeyLink::sign(&earlier, &now, Audience::Public, 1)
                 .unwrap()
