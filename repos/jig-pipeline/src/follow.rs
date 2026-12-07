@@ -815,6 +815,30 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Keep a `sequencer-set` naming `sequencer` as though it had arrived at
+    /// `seq` of `channel_id` before this server held the head it cites, for
+    /// other crates' tests of what a follower does with a kept move. Its
+    /// bundle and record are empty: it is never landed.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn keep_pending_move_for_tests(
+        &self,
+        channel_id: &str,
+        seq: u64,
+        sequencer: &str,
+    ) -> crate::persist::Result<()> {
+        self.keep_pending_move(
+            channel_id,
+            &PendingMove {
+                seq,
+                sequencer: sequencer.to_string(),
+                manifest: vec![],
+                code: vec![],
+                sig: vec![],
+                record: vec![],
+            },
+        )
+    }
+
     /// Keep a block of kind `kind` at `seq` of `channel_id`'s chain, with a
     /// record signed by a fixed test key, as though the owner's stream had landed
     /// it: for other crates' tests of what a channel answers a client that

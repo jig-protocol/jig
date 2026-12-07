@@ -32,7 +32,7 @@
 //! its signature and its record as byte strings, so a frame's base64 on the
 //! wire is the only expansion.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -353,6 +353,26 @@ impl PeerQuotas {
     }
 }
 
+/// The new sequencer a kept move names, spelled canonically, if it is a
+/// configured peer: the one source a follower takes the moved channel's
+/// records from (JEP-0005 rule 11a). `None` for any other server, which the
+/// operator has to add before the move can be followed.
+pub(crate) fn move_peer(federation: &FederationSection, sequencer: &str) -> Option<String> {
+    let did = Did::canonicalize(sequencer).ok()?.to_did_jig_string();
+    crate::v0_0_2_federation::configured_peer(federation, &did).map(|_| did)
+}
+
+/// What [`Stream::move_pulls`] found among the kept moves, each as
+/// (channel, new sequencer).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct MovePulls {
+    /// To catch up from: the new sequencer is a configured peer.
+    pub ask: Vec<(String, String)>,
+    /// Reported by this call as waiting on a server the operator has to add:
+    /// each move only the first time it is found waiting.
+    pub reported: Vec<(String, String)>,
+}
+
 /// How long to wait before each try again to take a move away that failed
 /// on a store error ([`Stream::record_moved_away`]).
 const MOVED_AWAY_RETRIES: [Duration; 3] = [
@@ -390,6 +410,10 @@ pub struct Stream {
     /// The follower's side of it: per (owner, channel), when the owner said
     /// to ask again.
     retry_at: Arc<Mutex<HashMap<(String, String), tokio::time::Instant>>>,
+    /// The kept moves already reported as waiting on a peer the operator has
+    /// to add, by (channel, the move's `seq`, its new sequencer): each is
+    /// reported once.
+    reported_moves: Arc<Mutex<HashSet<(String, u64, String)>>>,
     /// Told the channel of a fork a landing kept as its chain evidence, so
     /// that head gossip passes both records on ([`Self::on_fork`]).
     fork_kept: Arc<std::sync::OnceLock<ForkKept>>,
@@ -417,6 +441,7 @@ impl Stream {
             quotas,
             requests,
             retry_at: Arc::new(Mutex::new(HashMap::new())),
+            reported_moves: Arc::new(Mutex::new(HashSet::new())),
             fork_kept: Arc::new(std::sync::OnceLock::new()),
         }
     }
@@ -815,17 +840,64 @@ impl Stream {
         };
         // A move kept until this server holds the head it cites: catch up
         // from its new sequencer (JEP-0005 rule 11a).
-        match self.store().pending_moves() {
-            Ok(pending) => {
-                for (channel_id, moved) in pending {
-                    self.pull_from_head(&moved.sequencer, &channel_id);
-                }
-            }
-            Err(e) => tracing::warn!("listing kept moves: {e}"),
+        for (channel_id, sequencer) in self.move_pulls().ask {
+            self.pull_from_head(&sequencer, &channel_id);
         }
         for share in shares {
             self.pull_from_head(&share.peer_did, &share.channel_id);
         }
+    }
+
+    /// The kept moves to catch up on, as (channel, new sequencer): those
+    /// whose new sequencer is a configured peer. Only a configured peer is a
+    /// source of a channel's records, the owner's signature on a move
+    /// included (JEP-0005 rule 11a), so a move to any other server waits
+    /// until the operator adds it. It is asked nothing meanwhile, and a
+    /// warning names the channel and the server, once per channel and move.
+    pub(crate) fn move_pulls(&self) -> MovePulls {
+        let mut pulls = MovePulls::default();
+        let pending = match self.store().pending_moves() {
+            Ok(pending) => pending,
+            Err(e) => {
+                tracing::warn!("listing kept moves: {e}");
+                return pulls;
+            }
+        };
+        let mut reported = self
+            .reported_moves
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // A move no longer kept (landed, or replaced) is forgotten, so one
+        // kept again is reported again.
+        reported.retain(|(channel, seq, sequencer)| {
+            pending.iter().any(|(c, moved)| {
+                c == channel && moved.seq == *seq && moved.sequencer == *sequencer
+            })
+        });
+        for (channel_id, moved) in pending {
+            // Stopped at a fork (JEP-0005 rule 14): it takes nothing for the
+            // move, so there is no peer to wait for either.
+            if !self
+                .store()
+                .chain_evidence(&channel_id)
+                .is_ok_and(|e| e.is_empty())
+            {
+                continue;
+            }
+            if let Some(sequencer) = move_peer(&self.federation, &moved.sequencer) {
+                pulls.ask.push((channel_id, sequencer));
+            } else if reported.insert((channel_id.clone(), moved.seq, moved.sequencer.clone())) {
+                tracing::warn!(
+                    channel_id,
+                    sequencer = moved.sequencer,
+                    "the channel moved to a server that is not a configured \
+                     peer: nothing is taken of it until that server is added \
+                     to [federation] peers"
+                );
+                pulls.reported.push((channel_id, moved.sequencer));
+            }
+        }
+        pulls
     }
 
     /// Take the owner's move of a channel this server sequences away from it

@@ -1754,10 +1754,15 @@ pub enum Operation {
 /// signs, and the connection to the other side, so this needs neither.
 ///
 /// An offer is named by its id in hex, or by a prefix of it that names one
-/// offer.
-pub fn operate(store: &SqliteStore, operation: Operation) -> anyhow::Result<String> {
+/// offer. `federation` is the server's configured federation: listing names
+/// a moved channel that waits on a server not among its peers.
+pub fn operate(
+    store: &SqliteStore,
+    federation: &FederationSection,
+    operation: Operation,
+) -> anyhow::Result<String> {
     let (id, side, from, to, verb) = match operation {
-        Operation::List => return list(store),
+        Operation::List => return list(store, federation),
         Operation::Accept(id) => (
             id,
             Some(Side::Follower),
@@ -1802,7 +1807,7 @@ pub fn operate(store: &SqliteStore, operation: Operation) -> anyhow::Result<Stri
     ))
 }
 
-fn list(store: &SqliteStore) -> anyhow::Result<String> {
+fn list(store: &SqliteStore, federation: &FederationSection) -> anyhow::Result<String> {
     let offers = store.list_contract_offers()?;
     if offers.is_empty() {
         return Ok("no contract offers".to_string());
@@ -1836,6 +1841,26 @@ fn list(store: &SqliteStore) -> anyhow::Result<String> {
             .carried_upgrades()?
             .iter()
             .map(|stop| format!("needs upgrade: {stop}")),
+    );
+    // A carried channel whose owner moved it to a server this one does not
+    // take records from (JEP-0005 rule 11a): adding that server as a peer
+    // takes it on again. A channel stopped at a fork (rule 14) takes
+    // nothing for the move, so it waits on no peer.
+    lines.extend(
+        store
+            .pending_moves()?
+            .iter()
+            .filter(|(channel_id, moved)| {
+                crate::v0_0_2_stream::move_peer(federation, &moved.sequencer).is_none()
+                    && store.chain_evidence(channel_id).is_ok_and(|e| e.is_empty())
+            })
+            .map(|(channel_id, moved)| {
+                format!(
+                    "needs peer: channel {channel_id} moved to {}, which is not a \
+                     configured peer; add it to [federation] peers",
+                    moved.sequencer
+                )
+            }),
     );
     Ok(lines.join("\n"))
 }
@@ -2237,7 +2262,12 @@ mod tests {
 
         /// The follower's operator decides.
         fn decide(&self, operation: Operation) -> Result<String, String> {
-            operate(&self.follower.ingest_ctx.store, operation).map_err(|e| e.to_string())
+            operate(
+                &self.follower.ingest_ctx.store,
+                &self.follower.config.federation,
+                operation,
+            )
+            .map_err(|e| e.to_string())
         }
 
         /// The offers on `side` of `channel` in `state`.
@@ -2832,6 +2862,92 @@ mod tests {
         assert_eq!(Pair::head(&p.follower, &channel), Some(head));
         p.follows.stream.land(&p.owner.server_did, records).await;
         assert_eq!(Pair::head(&p.follower, &channel), Some(head + 1));
+    }
+
+    /// A follower holding a move to a server that is not one of its peers
+    /// takes nothing from it, and says so: a warning once per channel and
+    /// move, and a line in `contracts list`. Once the operator adds the
+    /// server as a peer, the next pull asks it (JEP-0005 rule 11a).
+    #[tokio::test]
+    async fn a_move_to_a_server_that_is_not_a_peer_waits_and_says_so() {
+        let p = pair(OfferPolicy::Accept).await;
+        let channel = p.shared(2).await;
+        // The channel moved to another server, kept until the follower holds
+        // the head the move cites. That server is connected, but the
+        // follower's operator has not listed it.
+        let key = SigningKey::from_bytes(&[46; 32]);
+        let new = did_of(&key);
+        let (out, mut rx) = PeerSender::new(Did::from_did_jig_string(&new).unwrap());
+        let _registration = p.follower.peers.register(out);
+        let asked = |rx: &mut tokio::sync::mpsc::Receiver<jig_pipeline::envelope::Envelope>| {
+            sent(rx)
+                .into_iter()
+                .filter(|(k, _)| k == crate::v0_0_2_stream::RECORDS_FROM_FRAME)
+                .filter_map(|(_, body)| {
+                    let value = jig_core::dcbor::decode(&body).ok()?;
+                    Some(value.get("channel_id")?.as_text()?.to_string())
+                })
+                .collect::<Vec<_>>()
+        };
+        let store = &p.follower.ingest_ctx.store;
+        store
+            .keep_pending_move_for_tests(&channel, u64::MAX >> 1, &new)
+            .unwrap();
+
+        let first = p.follows.stream.move_pulls();
+        assert_eq!(first.ask, vec![]);
+        assert_eq!(first.reported, vec![(channel.clone(), new.clone())]);
+        // Reported once, however often it pulls, and asked nothing.
+        p.follows.stream.pull_all();
+        p.follows.stream.pull_all();
+        assert_eq!(p.follows.stream.move_pulls(), Default::default());
+        assert_eq!(asked(&mut rx), Vec::<String>::new());
+        let listed = p.decide(Operation::List).unwrap();
+        assert!(
+            listed.contains(&format!(
+                "needs peer: channel {channel} moved to {new}, which is not a configured peer"
+            )),
+            "{listed}"
+        );
+
+        // The operator adds it: the next pull asks it, and nothing is
+        // reported or listed as waiting.
+        let mut added = (*p.follower).clone();
+        added.config.federation.peers.push(peer(
+            "ws://127.0.0.1:1/new",
+            new.clone(),
+            OfferPolicy::Hold,
+        ));
+        let follows = Contracts::new(&added);
+        let pulls = follows.stream.move_pulls();
+        assert_eq!(pulls.ask, vec![(channel.clone(), new.clone())]);
+        assert_eq!(pulls.reported, vec![]);
+        follows.stream.pull_all();
+        assert_eq!(asked(&mut rx), vec![channel.clone()]);
+        let listed = operate(store, &added.config.federation, Operation::List).unwrap();
+        assert!(!listed.contains("needs peer"), "{listed}");
+    }
+
+    /// A channel stopped at a fork takes nothing for a kept move, so a move
+    /// to a server that is not a peer is not reported as waiting on it.
+    #[tokio::test]
+    async fn a_forked_channel_reports_no_move_waiting_on_a_peer() {
+        let p = pair(OfferPolicy::Accept).await;
+        let channel = p.shared(1).await;
+        let new = did_of(&SigningKey::from_bytes(&[47; 32]));
+        let store = &p.follower.ingest_ctx.store;
+        store
+            .keep_pending_move_for_tests(&channel, u64::MAX >> 1, &new)
+            .unwrap();
+        store
+            .execute_for_tests(&format!(
+                "INSERT INTO chain_evidence (channel_id, seq, held, offered, found_at)
+                 VALUES ('{channel}', 1, x'01', x'02', 0);"
+            ))
+            .unwrap();
+        assert_eq!(p.follows.stream.move_pulls(), Default::default());
+        let listed = p.decide(Operation::List).unwrap();
+        assert!(!listed.contains("needs peer"), "{listed}");
     }
 
     /// A whole move between two servers (JEP-0005 rule 11a): the owner asks
@@ -4130,6 +4246,7 @@ mod tests {
         };
         operate(
             &p.owner.ingest_ctx.store,
+            &p.owner.config.federation,
             Operation::End(hex(&ours.offer_id)),
         )
         .unwrap();
@@ -4152,7 +4269,7 @@ mod tests {
     fn the_operator_lists_offers_and_names_one_by_a_prefix() {
         let store = SqliteStore::open_in_memory().unwrap();
         assert_eq!(
-            operate(&store, Operation::List).unwrap(),
+            operate(&store, &FederationSection::default(), Operation::List).unwrap(),
             "no contract offers"
         );
         let owner = SigningKey::from_bytes(&[3; 32]);
@@ -4176,18 +4293,28 @@ mod tests {
         };
         store.put_contract_offer(&row).unwrap();
         let id = hex(&offer.offer_id);
-        let listed = operate(&store, Operation::List).unwrap();
+        let listed = operate(&store, &FederationSection::default(), Operation::List).unwrap();
         assert!(
             listed.starts_with(&id) && listed.contains("follower") && listed.contains("held"),
             "{listed}"
         );
         for bad in ["abc", "zzzzzzzzzz", "00000000"] {
             assert!(
-                operate(&store, Operation::Accept(bad.into())).is_err(),
+                operate(
+                    &store,
+                    &FederationSection::default(),
+                    Operation::Accept(bad.into())
+                )
+                .is_err(),
                 "{bad}"
             );
         }
-        operate(&store, Operation::Accept(id[..8].to_uppercase())).unwrap();
+        operate(
+            &store,
+            &FederationSection::default(),
+            Operation::Accept(id[..8].to_uppercase()),
+        )
+        .unwrap();
         assert_eq!(
             store
                 .get_contract_offer(&offer.offer_id)
@@ -4881,7 +5008,7 @@ mod tests {
         );
         assert_eq!(Pair::head(&p.follower, &channel), Some(head));
         // And the operator's listing says why.
-        let listing = list(&p.follower.ingest_ctx.store).unwrap();
+        let listing = list(&p.follower.ingest_ctx.store, &p.follower.config.federation).unwrap();
         assert!(
             listing.contains(&format!(
                 "needs upgrade: channel {channel} at seq {} uses block kind `future-kind`",
