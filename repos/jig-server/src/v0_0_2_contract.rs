@@ -1835,13 +1835,15 @@ fn list(store: &SqliteStore, federation: &FederationSection) -> anyhow::Result<S
     );
     // A carried channel whose owner moved it to a server this one does not
     // take records from (JEP-0005 rule 11a): adding that server as a peer
-    // takes it on again.
+    // takes it on again. A channel stopped at a fork (rule 14) takes
+    // nothing for the move, so it waits on no peer.
     lines.extend(
         store
             .pending_moves()?
             .iter()
-            .filter(|(_, moved)| {
+            .filter(|(channel_id, moved)| {
                 crate::v0_0_2_stream::move_peer(federation, &moved.sequencer).is_none()
+                    && store.chain_evidence(channel_id).is_ok_and(|e| e.is_empty())
             })
             .map(|(channel_id, moved)| {
                 format!(
@@ -2892,6 +2894,8 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(p.follows.stream.move_pulls(), Default::default());
+        let listed = p.decide(Operation::List).unwrap();
+        assert!(!listed.contains("needs peer"), "{listed}");
     }
 
     /// A whole move between two servers (JEP-0005 rule 11a): the owner asks
