@@ -446,7 +446,7 @@ mod tests {
         assert_eq!(legacy_tier("#team", "open", "none"), frozen);
         assert_eq!(legacy_tier("#team", "restricted", "none"), frozen);
         // A DM is restricted: MLS DMs are private, plaintext ones frozen.
-        let dm = "#dm/0123456789abcdef";
+        let dm = &format!("#dm/{}", "0123456789abcdef".repeat(4));
         assert_eq!(
             legacy_tier(dm, "restricted", "mls").tier,
             Tier::Private.into()
