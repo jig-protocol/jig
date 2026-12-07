@@ -2990,6 +2990,30 @@ mod tests {
             (!old.channel_moves(&channel).unwrap().is_empty()).then_some(())
         })
         .await;
+
+        // Taken once: with the channel back at the old sequencer, the same
+        // move sent again moves nothing, as a move at its seq is kept.
+        let me = p.owner.server_did.to_did_jig_string();
+        old.execute_for_tests(&format!(
+            "UPDATE channels SET sequencer_did = '{me}' WHERE id = '{channel}';"
+        ))
+        .unwrap();
+        let seq = Pair::head(&p.follower, &channel).unwrap();
+        let frame = Contracts::new(&p.follower)
+            .stream
+            .records_from(&channel, seq)
+            .unwrap()
+            .unwrap();
+        Contracts::new(&p.owner)
+            .stream
+            .land(&p.follower.server_did, frame)
+            .await;
+        let sequencer = old
+            .get_channel_by_id(&channel)
+            .unwrap()
+            .unwrap()
+            .sequencer_did;
+        assert!(jig_pipeline::handshake::same_did(&sequencer, &me));
     }
 
     /// A move reaches the servers that were away when it landed (JEP-0005

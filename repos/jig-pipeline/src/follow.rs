@@ -1175,12 +1175,30 @@ pub fn record_moved_away(
         let tx = conn
             .unchecked_transaction()
             .map_err(crate::persist::PersistError::from)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO channel_moves (channel_id, seq, sequencer, previous, block_cid)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![chan.id, record.seq as i64, set.sequencer, me, block_cid],
-        )
-        .map_err(crate::persist::PersistError::from)?;
+        // Checked again under the lock: another move taken since the check
+        // above, or this one taken before, changes nothing here.
+        let now: String = tx
+            .query_row(
+                "SELECT sequencer_did FROM channels WHERE id = ?1",
+                params![chan.id],
+                |r| r.get(0),
+            )
+            .map_err(crate::persist::PersistError::from)?;
+        if !crate::handshake::same_did(&now, me) {
+            return Err(FollowError::Mismatch("the channel moved meanwhile"));
+        }
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO channel_moves (channel_id, seq, sequencer, previous, block_cid)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![chan.id, record.seq as i64, set.sequencer, me, block_cid],
+            )
+            .map_err(crate::persist::PersistError::from)?;
+        if inserted == 0 {
+            return Err(FollowError::Mismatch(
+                "a move at this seq was taken already",
+            ));
+        }
         tx.execute(
             "UPDATE channels SET sequencer_did = ?1 WHERE id = ?2",
             params![set.sequencer, chan.id],
