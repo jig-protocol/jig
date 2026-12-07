@@ -414,7 +414,13 @@ pub struct Stream {
     /// to add, by (channel, the move's `seq`, its new sequencer): each is
     /// reported once.
     reported_moves: Arc<Mutex<HashSet<(String, u64, String)>>>,
+    /// Told the channel of a fork a landing kept as its chain evidence, so
+    /// that head gossip passes both records on ([`Self::on_fork`]).
+    fork_kept: Arc<std::sync::OnceLock<ForkKept>>,
 }
+
+/// What [`Stream`] calls with a channel whose landing kept a fork.
+pub type ForkKept = Box<dyn Fn(&str) + Send + Sync>;
 
 impl Stream {
     /// A stream for this server. It lands nothing until [`Self::run`].
@@ -436,6 +442,7 @@ impl Stream {
             requests,
             retry_at: Arc::new(Mutex::new(HashMap::new())),
             reported_moves: Arc::new(Mutex::new(HashSet::new())),
+            fork_kept: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -812,6 +819,12 @@ impl Stream {
         self.send(peer, RECORDS_FROM_FRAME, body);
     }
 
+    /// Call `kept` with each channel a landing stops at a fork. Set once, for
+    /// this stream and every clone of it.
+    pub fn on_fork(&self, kept: ForkKept) {
+        let _ = self.fork_kept.set(kept);
+    }
+
     /// Ask every owner this server follows for the records past its head. A
     /// channel stopped at a fork is not asked: it takes nothing more.
     pub fn pull_all(&self) {
@@ -831,19 +844,6 @@ impl Stream {
             self.pull_from_head(&sequencer, &channel_id);
         }
         for share in shares {
-            let stopped = self
-                .store()
-                .chain_evidence(&share.channel_id)
-                .map(|e| !e.is_empty())
-                .unwrap_or(true)
-                || self
-                    .store()
-                    .carried_upgrade(&share.channel_id)
-                    .map(|stop| stop.is_some())
-                    .unwrap_or(true);
-            if stopped {
-                continue;
-            }
             self.pull_from_head(&share.peer_did, &share.channel_id);
         }
     }
@@ -929,10 +929,19 @@ impl Stream {
     }
 
     /// Ask `peer` for `channel_id`'s records past this server's head.
-    fn pull_from_head(&self, peer: &str, channel_id: &str) {
+    pub(crate) fn pull_from_head(&self, peer: &str, channel_id: &str) {
         // Stopped for an upgrade (JEP-0005 rule 14c): asked for nothing, on
         // the periodic pull or on a retry the owner scheduled before the stop.
         if !matches!(self.store().carried_upgrade(channel_id), Ok(None)) {
+            return;
+        }
+        // Stopped at a fork (JEP-0005 rule 14): it takes nothing more, so
+        // nothing is asked for, whether by the periodic pull or for a head.
+        if !self
+            .store()
+            .chain_evidence(channel_id)
+            .is_ok_and(|e| e.is_empty())
+        {
             return;
         }
         match self.store().latest_ingest_record(channel_id) {
@@ -1024,6 +1033,14 @@ impl Stream {
                 // only bring the same block (JEP-0005 rule 14c). Logged once,
                 // where the channel stopped.
                 Err(FollowError::NeedsUpgrade { .. }) => return,
+                // A fork kept as the channel's evidence where the block
+                // landed (logged there): passed on as a head's would be.
+                Err(FollowError::Fork { channel_id, .. }) => {
+                    if let Some(kept) = self.fork_kept.get() {
+                        kept(&channel_id);
+                    }
+                    return;
+                }
                 Err(e) => {
                     tracing::warn!(
                         peer = sequencer,

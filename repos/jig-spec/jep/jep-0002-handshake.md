@@ -261,7 +261,9 @@ Draft. Field names are provisional. The design behind this revision is
     `refusal` that drops a suite a signed `welcome` advertised; a signed `welcome` and the
     `server-manifest` block and record it cites (rule 12) that disagree; or two key links
     (JEP-0012) out of one DID the pin held, to two different DIDs, which show that
-    someone other than the server holds that key. Frames are not signed, so
+    someone other than the server holds that key. Records the server signed under an
+    earlier DID count when the bundle carries the key links (JEP-0012) that lead from
+    that DID to the one the pin holds. Frames are not signed, so
     a frame the welcome did not allow is kept as evidence but does not cause it. Timeouts,
     closed connections and malformed frames never do, and neither does evidence imported
     from others.
