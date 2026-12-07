@@ -71,7 +71,9 @@ unknown-git = "deny"
 # landing against our dep graph still fails CI and forces a deliberate call.
 # Each entry carries the crate it suppresses and why it is acceptable today.
 #
-# Last audited against the graph: 2026-10-11 (jig-mls / openmls 0.9 added;
+# Last audited against the graph: 2026-12-07 (wasmtime 51.0.0 -> 51.0.1 for
+# RUSTSEC-2026-0633/0634/0636-0643/0645/0646/0648); before that, 2026-10-11
+# (jig-mls / openmls 0.9 added;
 # one build-time unmaintained entry, RUSTSEC-2026-0173); before that, 2026-10-05 (post wasmtime 47.0.4 -> 48.0.5
 # for RUSTSEC-2026-0314/0315/0316 and 0321-0327, and rustls 0.23.31 -> 0.23.45+
 # for RUSTSEC-2026-0285; before that, 2026-09-11, post wasmtime 47.0.3 -> 47.0.4
@@ -185,7 +187,7 @@ ignore = [
     # a >=0.103.12 fixes. Unifying on rustls 0.23 removed the 0.102 copy, and
     # rustls-pemfile went with it (rustls-pki-types parses PEM itself).
 
-    # --- No wasmtime entries. jig-runtime + jig-server are on wasmtime 49.0.3
+    # --- No wasmtime entries. jig-runtime + jig-server are on wasmtime 51.0.1
     #     (Cargo.lock is authoritative),
     #     which carries fixes for every wasmtime advisory currently published
     #     against our graph — including RUSTSEC-2026-0096 (aarch64 Cranelift
