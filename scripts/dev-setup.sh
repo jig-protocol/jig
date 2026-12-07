@@ -50,14 +50,23 @@ echo "System:"
 for tool in git curl; do
 	if have "$tool"; then ok "$tool"; else miss "$tool (install it with your package manager)"; fi
 done
-# rusqlite builds SQLite from source and ring has C and assembly, so a C
-# toolchain is needed; nothing links OpenSSL.
+# rusqlite builds SQLite from source and aws-lc-sys (the TLS crypto, with
+# post-quantum key exchange) builds AWS-LC, so a C toolchain and cmake are
+# needed; nothing links OpenSSL.
 if have cc; then
 	ok "C compiler (cc)"
 else
 	case "$(uname -s)" in
 	Darwin) miss "C compiler (run: xcode-select --install)" ;;
 	*) miss "C compiler (install build-essential, gcc or clang)" ;;
+	esac
+fi
+if have cmake; then
+	ok "cmake"
+else
+	case "$(uname -s)" in
+	Darwin) miss "cmake (run: brew install cmake)" ;;
+	*) miss "cmake (install it with your package manager)" ;;
 	esac
 fi
 

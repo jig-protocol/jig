@@ -123,11 +123,23 @@ impl JigServer {
         let router = router.layer(axum::extract::DefaultBodyLimit::max(
             crate::v0_0_2_limits::Limits::resolve(&self.config.limits).request_body,
         ));
+        // Post-quantum key exchange for everything but the public routes
+        // (`pq_gate`), outermost so nothing past it runs for a refusal.
+        let router =
+            crate::pq_gate::layer(router, crate::pq_gate::unterminated(&self.config.server));
         let drain = std::time::Duration::from_millis(self.config.server.shutdown_drain_ms);
 
         let addr: SocketAddr = format!("{}:{}", self.config.bind_address, self.config.port)
             .parse()
             .map_err(|e| ServerError::Config(format!("invalid bind address: {e}")))?;
+        if self.config.server.plaintext.is_some() && !addr.ip().is_loopback() {
+            return Err(ServerError::Config(format!(
+                "[server] plaintext = \"loopback-only\" serves plaintext with nothing in front, \
+                 so it listens on loopback only, not {addr}. Behind a TLS terminator that \
+                 requires post-quantum key exchange, set `tls_terminated_upstream = \
+                 \"post-quantum\"` instead"
+            )));
+        }
 
         let proxy =
             crate::proxy_protocol::ProxyProtocol::from_config(&self.config.server.proxy_protocol)
@@ -300,7 +312,8 @@ fn load_rustls_config(
     cert_path: &std::path::Path,
     key_path: &std::path::Path,
 ) -> Result<(RustlsServerConfig, CertificateDer<'static>)> {
-    jig_config::tls::load_rustls_config(cert_path, key_path).map_err(ServerError::Config)
+    jig_config::tls::load_rustls_config(cert_path, key_path, jig_client::tls::server_provider())
+        .map_err(ServerError::Config)
 }
 
 /// Serve `router` over rustls on an already-bound TcpListener. Each accepted
@@ -354,6 +367,20 @@ async fn serve_tls(
                 return;
             };
             let exporter = TlsExporter::of(tls.get_ref().1);
+            let key_exchange = tls
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| jig_client::tls::KeyExchange {
+                    group: group.name(),
+                });
+            if let Some(kx) = key_exchange.filter(|kx| !kx.post_quantum()) {
+                tracing::info!(
+                    %peer,
+                    group = ?kx.group,
+                    "classical TLS key exchange: this connection is served only the public routes"
+                );
+            }
             let service = hyper::service::service_fn(
                 move |mut req: hyper::Request<hyper::body::Incoming>| {
                     // What `into_make_service_with_connect_info` gives the
@@ -362,6 +389,10 @@ async fn serve_tls(
                         .insert(axum::extract::ConnectInfo(peer));
                     if let Some(exporter) = exporter {
                         req.extensions_mut().insert(exporter);
+                    }
+                    // What the post-quantum gate reads (`pq_gate`).
+                    if let Some(kx) = key_exchange {
+                        req.extensions_mut().insert(kx);
                     }
                     router.clone().oneshot(req)
                 },
@@ -458,6 +489,10 @@ async fn serve_plain(
         let watched = shutdown.clone();
         shutdown.spawn_cut(async move {
             let shutdown = watched;
+            // A trusted proxy's connection carries a PROXY header or is
+            // closed, so it is relayed; any other peer reached the listener
+            // directly and is served as itself.
+            let relayed = proxy.as_deref().is_some_and(|p| p.trusts(peer.ip()));
             let peer = tokio::select! {
                 peer = client_addr(proxy.as_deref(), &mut tcp, peer) => peer,
                 () = shutdown.cancelled() => None,
@@ -465,10 +500,17 @@ async fn serve_plain(
             let Some(peer) = peer else {
                 return;
             };
+            // A relayed connection is not taken as local by the post-quantum
+            // gate (`pq_gate`).
+            let via_proxy = relayed;
             let service = hyper::service::service_fn(
                 move |mut req: hyper::Request<hyper::body::Incoming>| {
                     req.extensions_mut()
                         .insert(axum::extract::ConnectInfo(peer));
+                    if via_proxy {
+                        req.extensions_mut()
+                            .insert(jig_client::tls::ViaProxyProtocol);
+                    }
                     router.clone().oneshot(req)
                 },
             );
@@ -482,6 +524,199 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tempfile::tempdir;
+
+    /// A TLS handshake over an in-memory pipe between this server's TLS
+    /// config, as it serves it, and a client offering `groups`. The group
+    /// the client negotiated, or why the handshake failed.
+    async fn handshake_with(
+        groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+    ) -> std::result::Result<rustls::NamedGroup, String> {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let dir = tempdir().unwrap();
+        let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+        std::fs::write(&cert, ck.cert.pem()).unwrap();
+        std::fs::write(&key, ck.signing_key.serialize_pem()).unwrap();
+        let (server, _) = load_rustls_config(&cert, &key).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ck.cert.der().clone()).unwrap();
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: groups.to_vec(),
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let served = tokio::spawn(async move { acceptor.accept(far).await.map(|_| ()) });
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let dialed = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(name, near)
+            .await;
+        let served = served.await.unwrap();
+        let tls = dialed.map_err(|e| e.to_string())?;
+        served.map_err(|e| e.to_string())?;
+        Ok(tls
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .expect("a finished handshake has a group")
+            .name())
+    }
+
+    /// A client with post-quantum key exchange gets it: the hybrid first,
+    /// ML-KEM-768 alone when that is all it offers.
+    #[tokio::test]
+    async fn the_server_negotiates_a_post_quantum_group() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        assert_eq!(
+            handshake_with(jig_client::tls::PQ_KX_GROUPS).await,
+            Ok(rustls::NamedGroup::X25519MLKEM768)
+        );
+        assert_eq!(
+            handshake_with(&[kx_group::MLKEM768]).await,
+            Ok(rustls::NamedGroup::MLKEM768)
+        );
+        // rustls takes the group of the key share the client sent when the
+        // server supports it, so a client that leads with X25519 gets X25519
+        // and is held by the gate (`pq_gate`). Jig clients offer no
+        // classical group.
+        assert_eq!(
+            handshake_with(&[kx_group::X25519, kx_group::X25519MLKEM768]).await,
+            Ok(rustls::NamedGroup::X25519)
+        );
+    }
+
+    /// A client offering only classical groups completes the handshake, so a
+    /// health check or a webhook sender without ML-KEM still reaches the
+    /// server; the gate serves it only the public routes.
+    #[tokio::test]
+    async fn a_client_offering_only_classical_groups_is_served_only_the_allowlist() {
+        use axum::routing::{get, post};
+        use rustls::crypto::aws_lc_rs::kx_group;
+
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let dir = tempdir().unwrap();
+        let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+        std::fs::write(&cert, ck.cert.pem()).unwrap();
+        std::fs::write(&key, ck.signing_key.serialize_pem()).unwrap();
+        let (rustls_config, _) = load_rustls_config(&cert, &key).unwrap();
+        let ok = || async { "ok" };
+        let router = Router::new()
+            .route("/healthz", get(ok))
+            .route("/.well-known/jig", get(ok))
+            .route("/metrics", get(ok))
+            .route("/_bridge/email/inbound", post(ok))
+            .route("/api/v1/channels", get(ok))
+            .route("/api/v1/ws", get(ok));
+        let router = crate::pq_gate::layer(router, jig_client::tls::Unterminated::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(serve_tls(
+            listener,
+            router,
+            rustls_config,
+            None,
+            crate::shutdown::Shutdown::new(),
+        ));
+
+        let client = |groups: &[&'static dyn rustls::crypto::SupportedKxGroup]| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(ck.cert.der().clone()).unwrap();
+            let provider = rustls::crypto::CryptoProvider {
+                kx_groups: groups.to_vec(),
+                ..rustls::crypto::aws_lc_rs::default_provider()
+            };
+            let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            jig_client::tls::http_client_builder()
+                .use_preconfigured_tls(tls)
+                .build()
+                .unwrap()
+        };
+        let base = format!("https://localhost:{port}");
+        let send = |client: &reqwest::Client, method: reqwest::Method, path: &str| {
+            let mut req = client.request(method, format!("{base}{path}"));
+            if path == "/api/v1/ws" {
+                req = req
+                    .header("connection", "upgrade")
+                    .header("upgrade", "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+            }
+            req.send()
+        };
+        let public = [
+            (reqwest::Method::GET, "/healthz"),
+            (reqwest::Method::GET, "/.well-known/jig"),
+            (reqwest::Method::GET, "/metrics"),
+            (reqwest::Method::POST, "/_bridge/email/inbound"),
+        ];
+        let held = [
+            (reqwest::Method::GET, "/api/v1/channels"),
+            (reqwest::Method::GET, "/api/v1/ws"),
+        ];
+
+        for groups in [
+            &[kx_group::X25519][..],
+            &[kx_group::SECP256R1, kx_group::SECP384R1][..],
+        ] {
+            let classical = client(groups);
+            for (method, path) in &public {
+                let resp = send(&classical, method.clone(), path).await.unwrap();
+                assert_eq!(resp.status(), 200, "{groups:?} {method} {path}");
+            }
+            for (method, path) in &held {
+                let resp = send(&classical, method.clone(), path).await.unwrap();
+                assert_eq!(resp.status(), 403, "{groups:?} {method} {path}");
+                let body: serde_json::Value = resp.json().await.unwrap();
+                assert_eq!(
+                    body["code"],
+                    jig_client::tls::POST_QUANTUM_REQUIRED,
+                    "{body}"
+                );
+            }
+        }
+
+        let post_quantum = client(jig_client::tls::PQ_KX_GROUPS);
+        for (method, path) in public.iter().chain(&held) {
+            if *path == "/api/v1/ws" {
+                continue;
+            }
+            let resp = send(&post_quantum, method.clone(), path).await.unwrap();
+            assert_eq!(resp.status(), 200, "post-quantum {method} {path}");
+        }
+        task.abort();
+    }
+
+    /// `[server] plaintext = "loopback-only"` on an address other than
+    /// loopback refuses boot, pointing at `tls_terminated_upstream`.
+    #[tokio::test]
+    async fn loopback_only_plaintext_on_another_address_refuses_boot() {
+        let dir = tempdir().unwrap();
+        let mut config = ServerConfig {
+            database_path: dir.path().join("test.db"),
+            bind_address: "0.0.0.0".into(),
+            port: 0,
+            ..Default::default()
+        };
+        config.server.plaintext = Some(jig_config::v0_0_2_server::Plaintext::LoopbackOnly);
+        let server = JigServer::new(config).expect("server");
+        let err = server
+            .serve_until(std::future::pending(), std::future::pending)
+            .await
+            .expect_err("refused at boot")
+            .to_string();
+        assert!(
+            err.contains("loopback only") && err.contains("tls_terminated_upstream"),
+            "{err}"
+        );
+    }
 
     #[tokio::test]
     async fn server_initializes() {
@@ -552,7 +787,7 @@ mod tests {
         // so it talks to our rustls 0.22 server (the default on macOS is
         // native-tls / Security.framework which rejects self-signed certs even
         // when danger_accept_invalid_certs is set at the hyper layer).
-        let client = reqwest::Client::builder()
+        let client = jig_client::tls::http_client_builder()
             .use_rustls_tls()
             .danger_accept_invalid_certs(true)
             .build()
@@ -602,7 +837,9 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ck.cert.der().clone()).unwrap();
         let client_config = Arc::new(
-            rustls::ClientConfig::builder()
+            rustls::ClientConfig::builder_with_provider(jig_client::tls::pq_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         );
@@ -698,7 +935,7 @@ mod tests {
         let mut seen = Vec::new();
         for _ in 0..2 {
             // A fresh client per request, so each one is its own TLS session.
-            let client = reqwest::Client::builder()
+            let client = jig_client::tls::http_client_builder()
                 .use_rustls_tls()
                 .tls_built_in_root_certs(false)
                 .add_root_certificate(root.clone())
@@ -800,6 +1037,46 @@ mod tests {
         task.abort();
     }
 
+    /// Under `plaintext = "loopback-only"` with PROXY protocol on, only a
+    /// connection a trusted proxy relayed is held by the gate: a local client
+    /// that reached the listener directly is served.
+    #[tokio::test]
+    async fn only_a_relayed_connection_counts_as_forwarded() {
+        use axum::routing::get;
+        let router = crate::pq_gate::layer(
+            Router::new().route("/content", get(|| async { "ok" })),
+            jig_client::tls::Unterminated {
+                loopback_only: true,
+                ..Default::default()
+            },
+        );
+        const GET_CONTENT: &[u8] = b"GET /content HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        for (trusted, relayed) in [("127.0.0.2", false), ("127.0.0.1", true)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bound = listener.local_addr().unwrap();
+            let task = tokio::spawn(serve_plain(
+                listener,
+                router.clone(),
+                Some(trusting(&[trusted])),
+                crate::shutdown::Shutdown::new(),
+            ));
+            let mut request = if relayed {
+                client_header(bound)
+            } else {
+                Vec::new()
+            };
+            request.extend_from_slice(GET_CONTENT);
+            let answer = exchange(bound, &request).await;
+            if relayed {
+                assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+                assert!(answer.contains("POST_QUANTUM_REQUIRED"), "{answer}");
+            } else {
+                assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            }
+            task.abort();
+        }
+    }
+
     #[tokio::test]
     async fn a_proxy_header_from_an_untrusted_peer_is_never_read() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -843,13 +1120,11 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(ck.cert.der().clone()).unwrap();
         let client_config = Arc::new(
-            rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
+            rustls::ClientConfig::builder_with_provider(jig_client::tls::pq_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
         );
         let connector = tokio_rustls::TlsConnector::from(client_config);
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
@@ -956,13 +1231,12 @@ mod tests {
                     let (server, _) = load_rustls_config(&cert, &key).unwrap();
                     let mut roots = rustls::RootCertStore::empty();
                     roots.add(ck.cert.der().clone()).unwrap();
-                    let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-                        rustls::crypto::ring::default_provider(),
-                    ))
-                    .with_safe_default_protocol_versions()
-                    .unwrap()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth();
+                    let client =
+                        rustls::ClientConfig::builder_with_provider(jig_client::tls::pq_provider())
+                            .with_protocol_versions(&[&rustls::version::TLS13])
+                            .unwrap()
+                            .with_root_certificates(roots)
+                            .with_no_client_auth();
                     (
                         Some((tokio_rustls::TlsConnector::from(Arc::new(client)), dir)),
                         Some(server),

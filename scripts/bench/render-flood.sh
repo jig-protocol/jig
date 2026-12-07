@@ -30,7 +30,7 @@ KEY="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
 # certificate rather than skipping the check on a self-signed one.
 sed -i -e "s#^database_path = .*#database_path = \"$D/jig.db\"#" -e "s#^port = .*#port = $PORT#" \
   -e 's#^bind_address = .*#bind_address = "127.0.0.1"#' -e '/^\[tls\]/,/^\[/ s#^enabled = .*#enabled = false#' \
-  -e "s#^server_did_keyfile = .*#server_did_keyfile = \"$D/server.key\"#" \
+  -e "s#^server_did_keyfile = .*#server_did_keyfile = \"$D/server.key\"\nplaintext = \"loopback-only\"#" \
   -e 's#^storage = "sealed"#storage = "sealed"\nunlock = "env:BENCH_KEY"#' \
   -e "s#^timeout_ms = .*#timeout_ms = $T#" \
   -e 's#^per_did_burst = .*#per_did_burst = 0#' -e 's#^per_did_per_second = .*#per_did_per_second = 0#' \
@@ -38,6 +38,7 @@ sed -i -e "s#^database_path = .*#database_path = \"$D/jig.db\"#" -e "s#^port = .
   "$D/config.toml"
 grep -q '^bind_address = "127.0.0.1"' "$D/config.toml" || { echo "the config template changed: no bind_address line" >&2; exit 1; }
 grep -A1 '^\[tls\]' "$D/config.toml" | grep -q '^enabled = false' || { echo "the config template changed: no [tls] enabled line" >&2; exit 1; }
+grep -q '^plaintext = "loopback-only"' "$D/config.toml" || { echo "the config template changed: no server_did_keyfile line" >&2; exit 1; }
 grep -q "^timeout_ms = $T\$" "$D/config.toml" || { echo "the config template changed: no timeout_ms line" >&2; exit 1; }
 grep -q '^unlock = "env:BENCH_KEY"' "$D/config.toml" || { echo "the config template changed: no [keys] storage line" >&2; exit 1; }
 BENCH_KEY="$KEY" "$BIN/jig-server" --config "$D/config.toml" keys generate --slot env:BENCH_KEY >/dev/null 2>&1

@@ -12,7 +12,7 @@ use jig_client::read_auth::{ReadProof, signable_path};
 async fn signed_get(who: &jig_client::Identity, url: &str) -> (u16, serde_json::Value) {
     let audience = integration_tests::harness::audience_for(url).await;
     let proof = ReadProof::sign(who, &audience, "GET", signable_path(url));
-    let mut req = reqwest::Client::new().get(url);
+    let mut req = jig_client::tls::http_client().get(url);
     for (name, value) in proof.headers() {
         req = req.header(name, value);
     }
@@ -64,7 +64,7 @@ async fn an_unsigned_read_is_refused_by_a_real_server() {
     let server = TestJigServer::start_with_full_kinds()
         .await
         .expect("server");
-    let resp = reqwest::Client::new()
+    let resp = jig_client::tls::http_client()
         .get(format!("{}/api/v1/channels", server.http_url()))
         .send()
         .await
@@ -116,7 +116,7 @@ async fn restricted_channels_are_gated_end_to_end() {
 
 /// Send `proof` as a GET of `url`, returning the status and error code.
 async fn send_proof(url: &str, headers: &[(&'static str, String)]) -> (u16, String) {
-    let mut req = reqwest::Client::new().get(url);
+    let mut req = jig_client::tls::http_client().get(url);
     for (name, value) in headers {
         req = req.header(*name, value);
     }

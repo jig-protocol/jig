@@ -234,7 +234,7 @@ mod tests {
         remember(&base, Trust::Unpinned, &stale);
 
         let url = format!("{base}/api/v1/channels");
-        let http = reqwest::Client::new();
+        let http = jig_client::tls::http_client();
         let resp = send_as(&base, Trust::Unpinned, &who, "GET", &url, b"", || {
             http.get(&url)
         })

@@ -49,7 +49,9 @@ async fn spawn_one_shot_tls_server() -> u16 {
     let key_der: PrivateKeyDer<'static> = PrivateKeyDer::Pkcs8(key_pkcs8);
 
     // 2. rustls server config that presents that cert.
-    let server_config = RustlsServerConfig::builder()
+    let server_config = RustlsServerConfig::builder_with_provider(jig_client::tls::pq_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3")
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)
         .expect("server config");

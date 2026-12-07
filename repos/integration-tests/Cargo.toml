@@ -57,18 +57,18 @@ wat = "1.0"
 rusqlite = { workspace = true }
 # alpha.1c #4 (h_tls_verifier): drive a real TLS handshake against a
 # self-signed cert to verify dangerously_disable_federation_tls.
-rcgen = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 # The last holder of the rustls 0.22 branch. h_tls_verifier stands up a real TLS
 # server, so it must speak the SAME rustls as jig-server/jig-client or it would be
-# testing a stack production does not run. Explicit `ring` for the same reason as
-# there: rustls 0.23 defaults to aws-lc-rs.
+# testing a stack production does not run: aws-lc-rs, the one provider in the
+# graph, with ML-KEM.
 tokio-rustls = { version = "0.26", default-features = false, features = [
     "logging",
-    "ring",
+    "aws_lc_rs",
     "tls12",
 ] }
 rustls = { version = "0.23", default-features = false, features = [
-    "ring",
+    "aws_lc_rs",
     "logging",
     "std",
     "tls12",

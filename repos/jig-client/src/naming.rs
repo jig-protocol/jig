@@ -270,24 +270,34 @@ impl NameResolver {
         roots: RootCertStore,
         tweak: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
     ) -> Self {
-        let ca_only = || {
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let ca_only = |provider| {
+            ClientConfig::builder_with_provider(provider)
                 .with_protocol_versions(&[&rustls::version::TLS13])
-                .expect("ring supports TLS 1.3")
+                .expect("aws-lc-rs supports TLS 1.3")
                 .with_root_certificates(roots.clone())
                 .with_no_client_auth()
         };
-        let base = || {
+        let base = |provider| {
             tweak(
-                reqwest::Client::builder()
+                crate::tls::http_client_builder()
                     .timeout(Duration::from_secs(10))
                     .redirect(reqwest::redirect::Policy::none())
-                    .use_preconfigured_tls(ca_only()),
+                    .use_preconfigured_tls(ca_only(provider)),
             )
         };
         Self {
-            http: base().build().expect("reqwest client"),
-            discovery: base().https_only(true).build().expect("reqwest client"),
+            // A nameserver: a jig endpoint, so post-quantum key exchange only.
+            http: base(crate::tls::pq_provider())
+                .build()
+                .expect("reqwest client"),
+            // FALLBACK: the suffix's own web host, which need not run jig. It
+            // serves the delegation document, public and signed by the
+            // suffix's key, which is checked whatever the transport; so a
+            // classical key exchange is taken when it offers no other.
+            discovery: base(crate::tls::fallback_provider())
+                .https_only(true)
+                .build()
+                .expect("reqwest client"),
             now: Arc::new(|| chrono::Utc::now().timestamp()),
         }
     }
@@ -537,7 +547,7 @@ async fn bound_client(
         .await
         .map_err(|e| e.to_string())?;
     let config = probed.config.expect("a bound probe over TLS has a config");
-    reqwest::Client::builder()
+    crate::tls::http_client_builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .use_preconfigured_tls(config.as_ref().clone())
@@ -718,17 +728,15 @@ mod tests {
             let hits = Arc::new(AtomicUsize::new(0));
             let acceptor = cert.map(|(cert, key)| {
                 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-                let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
-                ))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![CertificateDer::from(cert)],
-                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
-                )
-                .unwrap();
+                let config = rustls::ServerConfig::builder_with_provider(crate::tls::pq_provider())
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(
+                        vec![CertificateDer::from(cert)],
+                        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+                    )
+                    .unwrap();
                 tokio_rustls::TlsAcceptor::from(Arc::new(config))
             });
             let (r, h) = (routes.clone(), hits.clone());

@@ -107,6 +107,18 @@ seal_keys() {
   JIG_KEY_PASSPHRASE="$DRILL_PASSPHRASE" "$SRC/deploy/setup-server-key.sh" --nameserver "${args[@]}"
 }
 
+# 0 when `url`, fetched over TLS with only the classical X25519 group, is
+# refused with 403 and the code POST_QUANTUM_REQUIRED.
+classical_refused() {
+  local body status
+  body="$(mktemp)"
+  status="$(curl -sk --curves X25519 -o "$body" -w '%{http_code}' "$1")"
+  [ "$status" = 403 ] && grep -q '"POST_QUANTUM_REQUIRED"' "$body"
+  local ok=$?
+  rm -f "$body"
+  return "$ok"
+}
+
 step_start() {
   log "start"
   systemctl enable --now jig-server jig-nameserver jig-backup.timer
@@ -125,8 +137,9 @@ assert "unsafe_options_active" not in d, d["unsafe_options_active"]' || fail "/.
   local metrics
   metrics="$(curl -fsSk --max-time 10 "$SERVER/metrics")" || fail "/metrics"
   grep -q '^# TYPE' <<<"$metrics" || fail "/metrics is not Prometheus text"
-  [ "$(curl -sk -o /dev/null -w '%{http_code}' "$SERVER/api/v1/channels")" = 401 ] \
-    || fail "an unsigned channel list is not refused with 401"
+  # A client without ML-KEM (curl held to X25519) is served only the public
+  # routes: content gets 403 POST_QUANTUM_REQUIRED (transports.md).
+  classical_refused "$SERVER/api/v1/channels" || fail "a classical channel list is not refused with 403 POST_QUANTUM_REQUIRED"
   curl -fsSk "$NS/v1/health" | grep -q '"ok"' || fail "nameserver /v1/health"
   curl -fsSk "$NS/.well-known/jig-ns" | python3 -c '
 import json, sys
@@ -135,7 +148,7 @@ for k in ("server_did", "tls_binding"):
     assert k in d, k
 # jig-nameserver always sends it: [] when nothing unsafe is on.
 assert d["unsafe_options_active"] == [], d["unsafe_options_active"]' || fail "/.well-known/jig-ns"
-  curl -fsSk "$NS/v1/challenge" | grep -Eq '"challenge":"[0-9a-f]{64}"' || fail "nameserver /v1/challenge"
+  classical_refused "$NS/v1/challenge" || fail "a classical nameserver challenge is not refused with 403 POST_QUANTUM_REQUIRED"
   systemctl is-active --quiet jig-server jig-nameserver || fail "a unit is not active"
   echo "every row of the table checks"
 }

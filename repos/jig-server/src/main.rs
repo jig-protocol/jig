@@ -323,6 +323,9 @@ fn warn_on_ignored_legacy_config_files() {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Post-quantum TLS key exchange only, before anything builds a TLS config
+    // (`jig_client::tls::install_default_provider`).
+    jig_client::tls::install_default_provider();
     // Not `#[tokio::main]`: its runtime waits, without a bound, for blocking
     // work still running at exit, which would outlast the shutdown drain
     // (#424).
