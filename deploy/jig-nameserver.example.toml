@@ -16,7 +16,11 @@ suffix = "names.example.org"
 # /.well-known/jig-ns; jig clients accept it on that DID's word. Set both
 # paths to serve a CA-issued certificate instead (the DID vouches for it too).
 # `enabled = false` serves plaintext, which /.well-known/jig-ns advertises as
-# unsafe.
+# unsafe. Plaintext is served only the public routes (/v1/health,
+# /.well-known/jig-ns, /metrics) unless [network] says what is in front:
+# plaintext = "loopback-only" (local clients only; refused at boot off
+# loopback) or tls_terminated_upstream = "post-quantum" (a terminator that
+# requires ML-KEM key exchange).
 [tls]
 enabled = true
 # cert_path = "/etc/jig/nameserver.crt"

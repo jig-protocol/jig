@@ -139,7 +139,7 @@ async fn booted(server: TestJigServer) -> TestJigServer {
 async fn get(who: &Identity, url: &str) -> serde_json::Value {
     let audience = integration_tests::harness::audience_for(url).await;
     let proof = ReadProof::sign(who, &audience, "GET", signable_path(url));
-    let mut req = reqwest::Client::new().get(url);
+    let mut req = jig_client::tls::http_client().get(url);
     for (name, value) in proof.headers() {
         req = req.header(name, value);
     }

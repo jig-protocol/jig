@@ -559,6 +559,49 @@ impl SqliteStore {
         Ok(rows)
     }
 
+    /// The channels moved away from `previous` and not back to it since, each
+    /// with the newest such move (JEP-0005 rule 11a): what a server that
+    /// missed its moves is sent when it connects. A channel that moved on
+    /// again after leaving `previous` still has the move `previous` missed.
+    pub fn moves_away_from(
+        &self,
+        previous: &str,
+    ) -> crate::persist::Result<Vec<(String, ChannelMove)>> {
+        let conn = self.conn.lock().expect("poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT channel_id, seq, sequencer, previous, block_cid
+               FROM channel_moves ORDER BY channel_id, seq",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    ChannelMove {
+                        seq: r.get::<_, i64>(1)? as u64,
+                        sequencer: r.get(2)?,
+                        previous: r.get(3)?,
+                        block_cid: r.get(4)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut away: std::collections::BTreeMap<String, Option<ChannelMove>> =
+            std::collections::BTreeMap::new();
+        for (channel_id, m) in rows {
+            let slot = away.entry(channel_id).or_default();
+            if crate::handshake::same_did(&m.previous, previous) {
+                *slot = Some(m);
+            } else if crate::handshake::same_did(&m.sequencer, previous) {
+                // Moved back: `previous` sequences it again.
+                *slot = None;
+            }
+        }
+        Ok(away
+            .into_iter()
+            .filter_map(|(channel_id, m)| Some((channel_id, m?)))
+            .collect())
+    }
+
     /// The `sequencer-set` kept for `channel_id` until this server holds the
     /// head it cites, if any.
     pub fn pending_move(&self, channel_id: &str) -> crate::persist::Result<Option<PendingMove>> {
@@ -580,6 +623,31 @@ impl SqliteStore {
                 },
             )
             .optional()?)
+    }
+
+    /// Every kept move, by channel: the channels to ask its new sequencer
+    /// for the records up to the head it cites.
+    pub fn pending_moves(&self) -> crate::persist::Result<Vec<(String, PendingMove)>> {
+        let conn = self.conn.lock().expect("poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT channel_id, seq, sequencer, manifest, code, sig, record FROM pending_moves",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    PendingMove {
+                        seq: r.get::<_, i64>(1)? as u64,
+                        sequencer: r.get(2)?,
+                        manifest: r.get(3)?,
+                        code: r.get(4)?,
+                        sig: r.get(5)?,
+                        record: r.get(6)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     fn keep_pending_move(
@@ -1037,6 +1105,108 @@ impl SqliteStore {
         tx.commit()?;
         Ok(forked.map_or(Landing::Landed, |f| Landing::LandedForked(f.at)))
     }
+}
+
+/// This server, `me`, sequenced `channel_id` and its owner moved it away
+/// (JEP-0005 rule 11a): `bundle` is the owner's `sequencer-set`, and
+/// `record_bytes` its record, as the new sequencer `link` sent them. Checked
+/// as every reader checks a move, against the head this server signed; then
+/// kept as the channel's move, so this server refuses writes to it
+/// (`IngestError::SequencerMoved`) and never sequences it again. The block
+/// itself is not stored: its `seq` may hold a record of this server's own.
+///
+/// Returns how many records this server signed past the cited head: the
+/// writes the move left behind, for the operator.
+pub fn record_moved_away(
+    store: &SqliteStore,
+    bundle: BlockBundle<'_>,
+    sig: &[u8],
+    record_bytes: &[u8],
+    link: &str,
+    me: &str,
+) -> Result<u64, FollowError> {
+    let (manifest, kind) = carried_manifest(bundle.manifest_bytes)?;
+    if kind.known() != Some(BlockKind::SequencerSet) {
+        return Err(FollowError::Mismatch("not a sequencer move"));
+    }
+    let sender =
+        crate::ingest::verify_sig(bundle.manifest_bytes, bundle.code_bytes, &manifest, sig)?;
+    let record = IngestRecord::decode(record_bytes)?;
+    let set = jig_core::sequencer_move::SequencerSet::from_metadata(&manifest.metadata)?;
+    let chan = store
+        .get_channel_by_id_including_archived(&record.channel_id)?
+        .filter(|c| crate::handshake::same_did(&c.sequencer_did, me))
+        .ok_or(FollowError::Mismatch(
+            "a move of a channel this server does not sequence",
+        ))?;
+    if set.channel_id != chan.id || !crate::handshake::same_did(&set.sequencer, link) {
+        return Err(FollowError::Mismatch(
+            "the move names another channel or server",
+        ));
+    }
+    let block_cid = bundle
+        .block_cid()
+        .map_err(|e| IngestError::BundleMalformed(e.to_string()))?
+        .to_string();
+    if record.block_cid != block_cid {
+        return Err(FollowError::Mismatch("the record is for another block"));
+    }
+    if !chan.is_root_owner(&crate::effect::canonical_did_string(
+        &sender.to_did_jig_string(),
+    )) {
+        return Err(FollowError::Mismatch(
+            "a sequencer move signed by a DID that is not the channel's owner",
+        ));
+    }
+    record.verify(&set.sequencer)?;
+    set.check_record(record.seq, &record.prev, &record.sequencer)?;
+    let cited = store
+        .ingest_record_bytes(&chan.id, set.head.seq)?
+        .and_then(|b| IngestRecord::decode(&b).ok())
+        .filter(|h| h.hash() == set.head.hash && crate::handshake::same_did(&h.sequencer, me))
+        .ok_or(FollowError::Mismatch(
+            "the move cites a head this server did not sign",
+        ))?;
+    let past = store.chain_head_seq(&chan.id)?.unwrap_or(cited.seq) - cited.seq;
+    {
+        // The move and the channel's new sequencer commit together: a
+        // reader never sees one without the other.
+        let conn = store.conn.lock().expect("poisoned");
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(crate::persist::PersistError::from)?;
+        // Checked again under the lock: another move taken since the check
+        // above, or this one taken before, changes nothing here.
+        let now: String = tx
+            .query_row(
+                "SELECT sequencer_did FROM channels WHERE id = ?1",
+                params![chan.id],
+                |r| r.get(0),
+            )
+            .map_err(crate::persist::PersistError::from)?;
+        if !crate::handshake::same_did(&now, me) {
+            return Err(FollowError::Mismatch("the channel moved meanwhile"));
+        }
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO channel_moves (channel_id, seq, sequencer, previous, block_cid)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![chan.id, record.seq as i64, set.sequencer, me, block_cid],
+            )
+            .map_err(crate::persist::PersistError::from)?;
+        if inserted == 0 {
+            return Err(FollowError::Mismatch(
+                "a move at this seq was taken already",
+            ));
+        }
+        tx.execute(
+            "UPDATE channels SET sequencer_did = ?1 WHERE id = ?2",
+            params![set.sequencer, chan.id],
+        )
+        .map_err(crate::persist::PersistError::from)?;
+        tx.commit().map_err(crate::persist::PersistError::from)?;
+    }
+    Ok(past)
 }
 
 /// Check that this server, `me`, can take `chan` over by the `sequencer-set`
@@ -2125,6 +2295,37 @@ mod tests {
         rx
     }
 
+    /// A server that missed its move away from a channel is sent that move
+    /// even after the channel moved on again, and nothing once it moved back.
+    #[test]
+    fn a_server_gets_the_move_away_it_missed_after_later_moves() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mv = |seq, sequencer: &str, previous: &str| ChannelMove {
+            seq,
+            sequencer: sequencer.to_string(),
+            previous: previous.to_string(),
+            block_cid: format!("bafk{seq}"),
+        };
+        let did = |n: u8| jig_core::Did::from_ed25519_pubkey(&[n; 32]).to_did_jig_string();
+        let (a, b, c) = (&did(1), &did(2), &did(3));
+        store.record_move_for_tests("ch", &mv(3, b, a)).unwrap();
+        assert_eq!(
+            store.moves_away_from(a).unwrap(),
+            vec![("ch".to_string(), mv(3, b, a))]
+        );
+        store.record_move_for_tests("ch", &mv(5, c, b)).unwrap();
+        assert_eq!(
+            store.moves_away_from(a).unwrap(),
+            vec![("ch".to_string(), mv(3, b, a))]
+        );
+        assert_eq!(
+            store.moves_away_from(b).unwrap(),
+            vec![("ch".to_string(), mv(5, c, b))]
+        );
+        store.record_move_for_tests("ch", &mv(7, a, c)).unwrap();
+        assert!(store.moves_away_from(a).unwrap().is_empty(), "moved back");
+    }
+
     /// #454: a carried post reaches the bridge sink of a member the follower
     /// mirrors, as a post the server sequenced does. It is marked as not
     /// sequenced here and has no receipt, since the follower executed
@@ -2838,6 +3039,213 @@ mod tests {
         assert_eq!(next.seq, record.seq + 1);
         assert!(next.follows(&record));
         assert_eq!(next.sequencer, new_did);
+    }
+
+    /// A move away from this server that lands while a write is on its way
+    /// (JEP-0005 rule 11a) refuses the write at its landing, as one that came
+    /// after the move: no record of this server's past the move.
+    #[tokio::test]
+    async fn a_write_racing_a_move_away_is_refused_at_its_landing() {
+        let mut owner = Owner::new().await;
+        owner.text("before the move").await;
+        let me = owner.ctx.server_did.to_did_jig_string();
+        let elsewhere =
+            Did::from_ed25519_pubkey(SigningKey::from_bytes(&[52; 32]).verifying_key().as_bytes())
+                .to_did_jig_string();
+        let head = owner.ctx.store.chain_head_seq(&owner.channel).unwrap();
+        let store = owner.ctx.store.clone();
+        let channel = owner.channel.clone();
+        let to = elsewhere.clone();
+        crate::ingest::BEFORE_LANDING.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                store
+                    .record_move_for_tests(
+                        &channel,
+                        &ChannelMove {
+                            seq: head.unwrap() + 1,
+                            sequencer: to,
+                            previous: me,
+                            block_cid: "bafkmove".to_string(),
+                        },
+                    )
+                    .unwrap();
+            }));
+        });
+        let meta = serde_json::json!({"channel_id": owner.channel, "body": "racing"});
+        let parts = signed(&owner.user, BlockKind::TextRender, meta);
+        let got = ingest(
+            &owner.ctx,
+            bundle(&parts),
+            parts.2.clone(),
+            IngestSource::LocalClient {
+                conn_id: 1,
+                tiers: true,
+            },
+        )
+        .await;
+        assert!(
+            matches!(&got, Err(IngestError::SequencerMoved { sequencer, .. }) if *sequencer == elsewhere),
+            "{got:?}"
+        );
+        assert_eq!(
+            owner.ctx.store.chain_head_seq(&owner.channel).unwrap(),
+            head
+        );
+    }
+
+    /// An owner's member-add that a move away refuses at its landing
+    /// changes nothing: its membership write is in the landing's
+    /// transaction, so no member row stands without the block that adds it.
+    #[tokio::test]
+    async fn an_owner_member_add_racing_a_move_away_changes_nothing() {
+        let mut owner = Owner::new().await;
+        owner.text("before the move").await;
+        let me = owner.ctx.server_did.to_did_jig_string();
+        let elsewhere =
+            Did::from_ed25519_pubkey(SigningKey::from_bytes(&[54; 32]).verifying_key().as_bytes())
+                .to_did_jig_string();
+        let member =
+            Did::from_ed25519_pubkey(SigningKey::from_bytes(&[55; 32]).verifying_key().as_bytes())
+                .to_did_jig_string();
+        let head = owner.ctx.store.chain_head_seq(&owner.channel).unwrap();
+        let store = owner.ctx.store.clone();
+        let channel = owner.channel.clone();
+        let to = elsewhere.clone();
+        crate::ingest::BEFORE_LANDING.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                store
+                    .record_move_for_tests(
+                        &channel,
+                        &ChannelMove {
+                            seq: head.unwrap() + 1,
+                            sequencer: to,
+                            previous: me,
+                            block_cid: "bafkmove".to_string(),
+                        },
+                    )
+                    .unwrap();
+            }));
+        });
+        let meta = serde_json::json!({"channel_id": owner.channel, "member_did": member});
+        let parts = signed(&owner.user, BlockKind::MemberAdd, meta);
+        let got = ingest(
+            &owner.ctx,
+            bundle(&parts),
+            parts.2.clone(),
+            IngestSource::LocalClient {
+                conn_id: 1,
+                tiers: true,
+            },
+        )
+        .await;
+        assert!(
+            matches!(&got, Err(IngestError::SequencerMoved { sequencer, .. }) if *sequencer == elsewhere),
+            "{got:?}"
+        );
+        assert_eq!(
+            owner.ctx.store.chain_head_seq(&owner.channel).unwrap(),
+            head
+        );
+        assert!(
+            !owner
+                .ctx
+                .store
+                .is_member_by_id(&owner.channel, &member)
+                .unwrap(),
+            "a member row without the block that adds it"
+        );
+    }
+
+    /// An owner's member-add whose block fails to store, for any reason,
+    /// leaves no member row: the write and the block land together.
+    #[tokio::test]
+    async fn an_owner_member_add_that_fails_to_land_changes_nothing() {
+        let mut owner = Owner::new().await;
+        owner.text("before").await;
+        let member =
+            Did::from_ed25519_pubkey(SigningKey::from_bytes(&[56; 32]).verifying_key().as_bytes())
+                .to_did_jig_string();
+        let head = owner.ctx.store.chain_head_seq(&owner.channel).unwrap();
+        // The record's insert fails, after the effect would have been made.
+        owner
+            .ctx
+            .store
+            .execute_for_tests(
+                "CREATE TRIGGER no_records BEFORE INSERT ON ingest_records
+                 BEGIN SELECT RAISE(ABORT, 'refused for the test'); END;",
+            )
+            .unwrap();
+        let meta = serde_json::json!({"channel_id": owner.channel, "member_did": member});
+        let parts = signed(&owner.user, BlockKind::MemberAdd, meta);
+        let got = ingest(
+            &owner.ctx,
+            bundle(&parts),
+            parts.2.clone(),
+            IngestSource::LocalClient {
+                conn_id: 1,
+                tiers: true,
+            },
+        )
+        .await;
+        assert!(got.is_err(), "{got:?}");
+        assert_eq!(
+            owner.ctx.store.chain_head_seq(&owner.channel).unwrap(),
+            head
+        );
+        assert!(
+            !owner
+                .ctx
+                .store
+                .is_member_by_id(&owner.channel, &member)
+                .unwrap(),
+            "a member row without the block that adds it"
+        );
+    }
+
+    /// A channel moved away from this server and back again is this
+    /// server's: its writes land (JEP-0005 rule 11a).
+    #[tokio::test]
+    async fn a_channel_moved_away_and_back_takes_writes_again() {
+        let mut owner = Owner::new().await;
+        owner.text("before the moves").await;
+        let me = owner.ctx.server_did.to_did_jig_string();
+        let elsewhere =
+            Did::from_ed25519_pubkey(SigningKey::from_bytes(&[53; 32]).verifying_key().as_bytes())
+                .to_did_jig_string();
+        let head = owner
+            .ctx
+            .store
+            .chain_head_seq(&owner.channel)
+            .unwrap()
+            .unwrap();
+        for (seq, to, from) in [(head + 1, &elsewhere, &me), (head + 2, &me, &elsewhere)] {
+            owner
+                .ctx
+                .store
+                .record_move_for_tests(
+                    &owner.channel,
+                    &ChannelMove {
+                        seq,
+                        sequencer: to.clone(),
+                        previous: from.clone(),
+                        block_cid: format!("bafkmove{seq}"),
+                    },
+                )
+                .unwrap();
+        }
+        let meta = serde_json::json!({"channel_id": owner.channel, "body": "back again"});
+        let parts = signed(&owner.user, BlockKind::TextRender, meta);
+        let got = ingest(
+            &owner.ctx,
+            bundle(&parts),
+            parts.2.clone(),
+            IngestSource::LocalClient {
+                conn_id: 1,
+                tiers: true,
+            },
+        )
+        .await;
+        assert!(got.is_ok(), "{got:?}");
     }
 
     /// The move's write checks again what `check_takeover` checked: a record

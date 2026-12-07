@@ -38,7 +38,7 @@ async fn register_challenge(
     did: &str,
     alias_local: &str,
 ) -> (StatusCode, serde_json::Value) {
-    let resp = reqwest::Client::new()
+    let resp = jig_client::tls::http_client()
         .get(format!("{}/v1/challenge", ns.http_url()))
         .query(&[
             ("action", "register"),
@@ -324,7 +324,7 @@ async fn an_old_client_gets_a_clear_428() {
     );
 
     // A bare challenge, as the pre-JEP-0008 CLI fetched it.
-    let bare: serde_json::Value = reqwest::Client::new()
+    let bare: serde_json::Value = jig_client::tls::http_client()
         .get(format!("{}/v1/challenge", ns.http_url()))
         .send()
         .await

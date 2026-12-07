@@ -315,7 +315,9 @@ async fn a_plaintext_nameserver_is_refused_without_the_opt_in() {
         out.contains("dangerously_allow_plaintext_nameservers"),
         "{out}"
     );
-    let status = reqwest::get(format!("{url}/v1/resolve/deji@dj.jig"))
+    let status = jig_client::tls::http_client()
+        .get(format!("{url}/v1/resolve/deji@dj.jig"))
+        .send()
         .await
         .unwrap()
         .status();

@@ -62,7 +62,7 @@ impl Api<'_> {
             "GET",
             signable_path(&url),
         );
-        let mut req = reqwest::Client::new().get(&url);
+        let mut req = jig_client::tls::http_client().get(&url);
         for (name, value) in proof.headers() {
             req = req.header(name, value);
         }
@@ -72,7 +72,7 @@ impl Api<'_> {
     }
 
     async fn post(&self, path: &str, body: &Value) -> (u16, Value) {
-        let resp = reqwest::Client::new()
+        let resp = jig_client::tls::http_client()
             .post(self.url(path))
             .header("jig-capabilities", "tiers")
             .json(body)

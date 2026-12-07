@@ -287,7 +287,7 @@ impl Member {
 }
 
 async fn post(server: &TestJigServer, path: &str, block: &BuiltBlock) {
-    let resp = reqwest::Client::new()
+    let resp = jig_client::tls::http_client()
         .post(format!("{}{path}", server.http_url()))
         .header("jig-capabilities", "tiers")
         .json(&json!({
@@ -308,7 +308,7 @@ async fn post(server: &TestJigServer, path: &str, block: &BuiltBlock) {
 async fn publish_key_packages(server: &TestJigServer, m: &Member) {
     let mut kps = m.session.key_packages(3, false).unwrap();
     kps.extend(m.session.key_packages(1, true).unwrap());
-    let resp = reqwest::Client::new()
+    let resp = jig_client::tls::http_client()
         .post(format!("{}/api/v1/mls/key-packages", server.http_url()))
         .json(&json!({"key_packages_b64": kps.iter().map(|k| STANDARD.encode(k)).collect::<Vec<_>>()}))
         .send()
@@ -326,7 +326,7 @@ async fn add(server: &TestJigServer, owner: &Member, slug: &str, did: &str) {
         "GET",
         signable_path(&url),
     );
-    let mut req = reqwest::Client::new().get(&url);
+    let mut req = jig_client::tls::http_client().get(&url);
     for (name, value) in proof.headers() {
         req = req.header(name, value);
     }

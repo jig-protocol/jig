@@ -41,6 +41,54 @@ Before diving into transport-specific details, here are rules that apply to **al
 
 **For implementers:** Configure your TLS library to reject TLS 1.2 and older. Use OpenSSL 1.1.1+ or BoringSSL.
 
+### Post-Quantum Key Exchange Only
+
+A post-quantum key exchange here is `X25519MLKEM768` (the hybrid of X25519 and
+ML-KEM-768) or `MLKEM768`. Key exchange is covered in JEP-0013 section 5.2; this section
+states it for TLS.
+
+- **Clients MUST negotiate a post-quantum key exchange** toward a jig server or
+  nameserver, and fail closed when they cannot. There is no fallback to a classical group,
+  and no retry without one.
+- **A server MUST NOT serve a content-bearing or authenticated request without ML-KEM.** It
+  MAY complete a classical handshake, and on such a connection serve only the allowlist:
+  its health route; its public documents (its well-known documents and the hash-addressed
+  rulesets it declares); its unauthenticated metrics; and a bridge's inbound webhook,
+  whose content already crossed classical transport. Every other request is refused with
+  `403` and the error code `POST_QUANTUM_REQUIRED`, the WebSocket upgrade included.
+- **A request whose key exchange the server cannot see counts as classical**: plaintext,
+  or TLS terminated in front of the server. There are two exceptions, each an explicit
+  operator setting:
+  - **Loopback-only plaintext.** The server listens on a loopback address only, and
+    refuses to start otherwise. A request that shows it was forwarded (a `Forwarded` or
+    `X-Forwarded-*` header, or PROXY protocol) counts as classical.
+  - **A post-quantum terminator.** The operator states that a TLS terminator in front
+    requires a post-quantum key exchange from clients. The terminator then carries this
+    rule, and the server MUST be reachable only through it.
+
+**Why:** a recorded session whose key exchange is classical can be decrypted later by
+whoever breaks that group. The hybrid stays secret while either half holds.
+
+A third-party endpoint that is not a jig server MAY fall back to a classical group when it
+offers no other, where its traffic carries no secret: a suffix's web host serving its signed
+delegation document. One exception carries a secret: the reference email bridge's
+connection to its email provider's API (Resend), which carries the API key and each
+message. It prefers post-quantum, takes a classical group when the provider offers no
+other, and says so in its log. The message travels on over classical email whatever this hop
+negotiates, so post-quantum here matters once both sender and recipient have left classical
+email.
+
+**Scope:** this covers the key exchange only. The server's TLS certificate, and the DID
+signature that vouches for it, are not post-quantum.
+
+**Status:** the reference client and CLI offer only `X25519MLKEM768` and `MLKEM768`
+toward jig servers and nameservers; the two third-party endpoints above are the only ones
+that may fall back. The reference server and nameserver offer those groups first, also
+complete a classical handshake (X25519, P-256), and serve such a connection only the
+allowlist. The
+two exceptions are `[server] plaintext = "loopback-only"` and `[server]
+tls_terminated_upstream = "post-quantum"` (`[network]` on the nameserver).
+
 ### Server Certificates
 
 A server MAY serve a certificate no CA issued. It then vouches for it with its DID key, so

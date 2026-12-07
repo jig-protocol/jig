@@ -777,15 +777,15 @@ mod tests {
             Err(SuiteRefusal::Missing { field: "dm_peer" })
         );
         assert_eq!(
-            squat("#dm/0011223344556677"),
+            squat(&format!("#dm/{}", "0011223344556677".repeat(4))),
             Err(SuiteRefusal::Missing { field: "dm_peer" })
         );
         // The rest of the namespace is not a DM; restricted, it still needs
         // `mls` like any other restricted channel.
         assert_eq!(
-            squat("#email/0011223344556677"),
+            squat(&format!("#email/{}", "0011223344556677".repeat(4))),
             Err(SuiteRefusal::RestrictedNeedsMls {
-                slug: "#email/0011223344556677".to_string()
+                slug: format!("#email/{}", "0011223344556677".repeat(4))
             })
         );
     }

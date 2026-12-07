@@ -181,7 +181,9 @@ fn delegation(authorities: &[&TestNameserver], nameservers: &[String]) -> Delega
 }
 
 async fn challenge(ns: &TestNameserver) -> String {
-    let body: serde_json::Value = reqwest::get(format!("{}/v1/challenge", ns.http_url()))
+    let body: serde_json::Value = jig_client::tls::http_client()
+        .get(format!("{}/v1/challenge", ns.http_url()))
+        .send()
         .await
         .unwrap()
         .json()
@@ -200,7 +202,7 @@ async fn nameserver() -> TestNameserver {
 }
 
 async fn post(ns: &TestNameserver, path: &str, body: serde_json::Value) {
-    let resp = reqwest::Client::new()
+    let resp = jig_client::tls::http_client()
         .post(format!("{}{path}", ns.http_url()))
         .json(&body)
         .send()
@@ -268,7 +270,7 @@ async fn open_dm(server: &TestJigServer, bob: &Person, peer: &Person) -> String 
             "mls_ratchet_tree": STANDARD.encode(&created.ratchet_tree),
         }),
     );
-    let resp = reqwest::Client::new()
+    let resp = jig_client::tls::http_client()
         .post(format!("{}/api/v1/channels", server.http_url()))
         .json(&json!({
             "bundle_b64": STANDARD.encode(block.canonical_bytes()),
@@ -565,13 +567,14 @@ async fn a_forged_attestation_from_the_server_is_refused() {
 
     // The real answer, with the DID swapped. did:jig DIDs of ed25519 keys are
     // all one length, so the CBOR around it still parses.
-    let real: serde_json::Value =
-        reqwest::get(format!("{}/v1/resolve/{}", ns.http_url(), alice_name()))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+    let real: serde_json::Value = jig_client::tls::http_client()
+        .get(format!("{}/v1/resolve/{}", ns.http_url(), alice_name()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let mut envelope = URL_SAFE_NO_PAD
         .decode(real["attestation"].as_str().unwrap())
         .unwrap();

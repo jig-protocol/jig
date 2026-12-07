@@ -351,6 +351,15 @@ pub struct ConnectOptions {
     pub stopped: HashSet<String>,
     /// Called when a carried channel's owner forks it ([`ChannelFork`]).
     pub on_channel_fork: Option<ChannelForkHook>,
+    /// The owners of the channels this device pinned on the server, by
+    /// channel id: who may move a channel's sequencer (JEP-0005 rule 11a;
+    /// [`crate::pins::Pins::owners`]). A channel with none takes no move.
+    pub owners: HashMap<String, Vec<String>>,
+    /// The sequencer moves this device verified, by channel id
+    /// ([`crate::pins::Pins::moves`]): a channel's chain on this connection
+    /// starts from them, so a record past a move is held to the new
+    /// sequencer even when the move is not delivered again.
+    pub moves: HashMap<String, Vec<crate::chain::HeadMove>>,
 }
 
 /// Per-channel delivery senders, keyed by channel slug.
@@ -650,6 +659,8 @@ impl Client {
             carried,
             stopped,
             on_channel_fork,
+            owners,
+            moves,
         } = options;
         let url = Url::parse(server_url).map_err(|e| ClientError::BadUrl(e.to_string()))?;
         // Map http(s) → ws(s) if user gave HTTP scheme; otherwise leave alone.
@@ -667,6 +678,32 @@ impl Client {
         // A server's messages are held to what a legitimate one sends
         // (`crate::limits`), not tungstenite's 64 MiB default.
         let ws_config = Some(crate::limits::ws_config());
+        // Over TLS with no config of the caller's, the system's CA roots,
+        // still post-quantum only: tungstenite's own default would take a
+        // classical key exchange.
+        let tls = match tls {
+            None if scheme == "wss" => {
+                Some(std::sync::Arc::new(crate::tls::pq_system_roots_config()))
+            }
+            // A jig server is reached over post-quantum key exchange only,
+            // whoever built the config: one that offers any other group is
+            // refused before anything is dialled.
+            Some(config) if scheme == "wss" => {
+                let outside = crate::tls::outside_policy(config.crypto_provider());
+                if !outside.is_empty() {
+                    return Err(ClientError::Connect(format!(
+                        "the TLS config offers key exchange groups outside the post-quantum \
+                         policy ({outside:?}); a jig server is reached over {:?} only",
+                        crate::tls::PQ_KX_GROUPS
+                            .iter()
+                            .map(|g| g.name())
+                            .collect::<Vec<_>>()
+                    )));
+                }
+                Some(config)
+            }
+            tls => tls,
+        };
         let (ws, _resp) = match tls {
             Some(config) => {
                 tokio_tungstenite::connect_async_tls_with_config(
@@ -913,12 +950,29 @@ impl Client {
                                             signers,
                                             None,
                                         )
+                                        .with_owners(
+                                            owners
+                                                .get(&record.channel_id)
+                                                .cloned()
+                                                .unwrap_or_default(),
+                                        )
+                                        .with_moves(
+                                            moves
+                                                .get(&record.channel_id)
+                                                .cloned()
+                                                .unwrap_or_default(),
+                                        )
                                     });
                                 // The head as it was: a `seen` at its `seq`
                                 // is judged against its record even after
                                 // this block moves the head past it.
                                 let before = chain.head().and_then(|h| h.record.clone());
-                                let step = chain.accept_live(record, cid.as_deref());
+                                let step = chain.accept_block_live(
+                                    record,
+                                    cid.as_deref(),
+                                    &bundle_b64,
+                                    sig_b64.as_deref(),
+                                );
                                 for defect in chain.take_clock_defects() {
                                     tracing::warn!("{defect}");
                                     lock_defects(&defects_for_reader).push(defect);
@@ -1982,6 +2036,42 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.keep();
         Identity::generate_for_tests(&path)
+    }
+
+    /// A `wss` connection over a caller's TLS config that offers a classical
+    /// key exchange group is refused before anything is dialled; one held
+    /// to the post-quantum policy is not refused for it.
+    #[tokio::test]
+    async fn a_wss_config_with_classical_groups_is_refused() {
+        // Nothing listens here: a refusal that dialled would fail otherwise.
+        let url = "wss://127.0.0.1:9";
+        let classical = Arc::new(crate::tls::ca_config(crate::tls::fallback_provider()));
+        let refused = Client::connect_with_tls(
+            url,
+            test_identity(),
+            jig_pipeline::handshake::ClientOffer::default(),
+            Some(classical),
+        )
+        .await;
+        match refused {
+            Err(ClientError::Connect(why)) => {
+                assert!(why.contains("outside the post-quantum policy"), "{why}");
+            }
+            other => panic!("expected a refusal, got {:?}", other.err()),
+        }
+        let held = Client::connect_with_tls(
+            url,
+            test_identity(),
+            jig_pipeline::handshake::ClientOffer::default(),
+            Some(Arc::new(crate::tls::pq_ca_config())),
+        )
+        .await;
+        match held {
+            Err(ClientError::Connect(why)) => {
+                assert!(!why.contains("post-quantum policy"), "{why}");
+            }
+            other => panic!("nothing listens there, got {:?}", other.err()),
+        }
     }
 
     /// Spin up a tiny WS server on an ephemeral port. The handler closure

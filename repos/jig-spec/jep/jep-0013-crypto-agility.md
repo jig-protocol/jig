@@ -1,12 +1,12 @@
 +++
 jep = 0013
-title = "Crypto Agility and a Post-Quantum Path"
+title = "Post-Quantum Cryptography at 0.3"
 status = "Draft"
 type = "Standards Track"
 category = "Security"
 authors = ["DJ <dev@jig.onl>"]
 created = "2026-10-25"
-requires = ["0001", "0002", "0004", "0005", "0008", "0012"]
+requires = ["0001", "0002", "0004", "0005", "0008", "0009", "0012"]
 replaces = []
 superseded_by = []
 discussions_to = "https://github.com/jig-protocol/jig/issues"
@@ -14,81 +14,81 @@ discussions_to = "https://github.com/jig-protocol/jig/issues"
 
 # Abstract
 
-Every signature in jig today is ed25519, and every encrypted channel uses one MLS
-ciphersuite, `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` (0x0001). Neither choice is
-named anywhere a verifier reads it. The algorithm is implied by the DID's form, the
-signature's length and a constant in `jig-mls`.
+Every signature in jig 0.2 is ed25519, and every encrypted channel uses one MLS
+ciphersuite, `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` (0x0001). This JEP treats
+X25519, Ed25519 and P-256 as broken, and makes post-quantum cryptography mandatory from
+0.3.0. 0.3.0 is a flag day: it does not read 0.2 identities, signatures or channels.
 
-This JEP is jig's side of the plan for moving to other algorithms, ML-DSA and ML-KEM
-included, without a flag day. It specifies:
+It specifies:
 
-1. **A signature-algorithm registry.** A DID's form names its algorithm, and a verifier
-   takes the algorithm from the DID and never from the signed object.
-2. **A new DID form** for keys other than ed25519, including a hybrid ed25519 + ML-DSA key.
-   The existing form stays valid for ed25519 forever.
-3. **How each signed artefact moves.** This covers DIDs, key links, receipts, attestations,
-   the handshake, request proofs, block signatures and the proof-of-work binding. The
-   COSE-based artefacts need no new format; the rest get versioned successors.
-4. **How a post-quantum or hybrid MLS ciphersuite is registered and allowed per channel.**
-   It goes through the existing suite registry (JEP-0001, D13), and the #303 ciphersuite
-   gate is generalised from "jig's suite" to "this channel's suite".
-5. **Adoption criteria.** jig builds no suite and no primitive of its own. It adopts a vetted,
-   pluggable suite when one exists, after general availability (GA).
+1. **A signature-algorithm registry** in which every classical algorithm is `refused`. A
+   verifier takes the algorithm from the signer's DID, never from the signed object.
+2. **One DID form.** The DID is a hash of an algorithm tag and a hash-based root key
+   (SLH-DSA). The root delegates ML-DSA-87 operational keys, so the DID survives a rotation
+   of the operational keys, and a pre-rotation commitment lets the root itself rotate.
+3. **ML-DSA-87 for every other signature:** blocks, records, receipts, attestations, the
+   handshake, request proofs and the admission proof. Each has a size budget, and request
+   proofs move out of HTTP headers.
+4. **One MLS ciphersuite:** ML-KEM-1024, AES-256-GCM, SHA-384 and ML-DSA-87.
+5. **256-bit symmetric keys everywhere**, TLS to jig endpoints that fails closed without
+   ML-KEM, and server authentication by an ML-DSA-87 signature over each connection's TLS
+   exporter, so that nothing relies on the certificate.
+6. **An implementation gate**: known-answer vectors, fuzzed verification and an audit
+   budget, in place of waiting for RFCs.
+7. **One 0.3 plan**, shipped with the crate rename.
 
 # Motivation
 
-- **Harvest now, decrypt later.** MLS ciphertext recorded today can be decrypted by anyone
-  who later breaks X25519. That threat needs only a post-quantum KEM, and it is the reason
-  the KEM can move before signatures do.
-- **Forgery later.** Once ed25519 can be broken, anyone can sign as any `did:jig` whose
-  public key they know, and every DID's public key is its name. A DID has to move to a new
-  key before that day, and the move has to be verifiable without a trusted party. That
-  is a key link (JEP-0012).
-- **Algorithm choices are hard-wired today.** The survey in the next section lists eleven
-  places. Some carry no domain string, and some check the signature in non-strict mode.
-  Fixing them once, with a rule, costs less than fixing them algorithm by algorithm.
-- **Operators own their encryption** (JEP-0001). A post-quantum suite is one more registered
-  suite, chosen per channel at creation. It is not a protocol version.
+## Posture
 
-**Goals.**
-- An identity can move from ed25519 to a post-quantum or hybrid key while keeping its
-  channels, names, contacts and server standing.
-- A channel can be created under a post-quantum or hybrid MLS ciphersuite.
-- Neither move needs every server or client to upgrade at once.
+jig treats the curves it uses today as broken. This is a policy decision, not a
+cryptanalytic result, and it is deliberately more conservative than the public record:
 
-**Non-goals.**
-- Choosing the post-quantum algorithms. This JEP names candidates and sets the bar for
-  adopting them.
-- Building a suite, a KEM, a signature scheme or an MLS implementation.
-- Migrating an existing channel to a new suite in place. A new suite is a new channel
-  (JEP-0001 open question 6).
-- Hash-function agility. BLAKE3 is not affected by the quantum threats above; CIDs already
-  carry a multihash code.
+- **NSA, "Immediate Actions to Push Toward Post-Quantum" (2026-12-02)** tells its
+  audience to move to post-quantum cryptography now. Public reading of it names Ed25519,
+  excludes P-256 by implication, and leaves the status of X25519 open.
+- **Filippo Valsorda,
+  ["What to Make of the NSA Advisory"](https://words.filippo.io/nsa-advisory/)**, reads the
+  advisory as pointing at 256-bit elliptic curves as a class, P-256 and the Curve25519 family
+  included.
 
-**Position (DJ, 2026-10-25).** jig does not build its own suite. It adopts a vetted, pluggable
-suite when one exists, and this JEP is the plan on jig's side. Step A (section 5), the
-signature-algorithm registry, strict verification and a domain string on block signatures,
-is pre-GA hardening. The key-hash DID form and post-quantum suites (steps B to E) stay
-post-GA.
+jig does not wait to learn which reading is right. A protocol whose identities are keys
+cannot repair a broken identity key after the fact, so the cost of being early is a flag day
+and larger objects, while the cost of being late is every identity at once. jig therefore
+treats X25519, Ed25519 and P-256 as broken for every purpose: no new signature, no key
+exchange, and no verification of an old signature as evidence of anything.
 
-## Where the algorithm is fixed today
+## Diversity
 
-| Artefact | Encoding today | Algorithm named? |
-| --- | --- | --- |
-| DID (`jig-core/src/did.rs`) | `did:jig:z` + lowercase unpadded base32 of the 32-byte ed25519 key | Implied by the `z` sigil and the length |
-| COSE objects (`jig-core/src/cose.rs`): receipts `jig-block-receipt-v1`, key links `jig-key-link-v1`, naming objects, contract messages, `ingest` records `jig-ingest-v2`, operator and program policies, evidence bundles, the handshake refusal | COSE_Sign1 or COSE_Sign over deterministic CBOR, protected header `{1: -8}` | Yes, but the parser accepts only `-8` |
-| Handshake welcome `jig-handshake-welcome-v2` (`jig-pipeline/src/handshake.rs`) | Raw ed25519 over length-prefixed canonical bytes | No |
-| Peer proof `jig-handshake-peer-v1` | Raw ed25519 over a BLAKE3 digest | No |
-| TLS binding `jig-tls-binding-v1` (`jig-core/src/tls_binding.rs`) | Raw ed25519 over a BLAKE3 digest | No |
-| Request proof `jig-request-auth-v2` (`jig-core/src/request_auth.rs`) | Raw ed25519, verified strictly, over a BLAKE3 digest that includes the signer's DID and the audience server's DID (JEP-0015 §8); `v1`, which included neither, is refused | No |
-| Block signature (`jig-pipeline/src/ingest.rs`) | Raw ed25519 over a JSON array of the manifest and code bytes, with **no domain string** | No |
-| Admission proof `jig-admission-v2` (`jig-core/src/admission_pow.rs`) | Raw ed25519 | No |
-| Proof-of-work `jig-pow-v1` (`jig-core/src/pow.rs`) | BLAKE3 over the verifier and subject **DID strings** | Not a signature; no algorithm depends on the key |
-| MLS credential (`jig-mls/src/credential.rs`) | `BasicCredential` with the DID; the leaf's signature key **is** the DID's ed25519 key | Implied by the ciphersuite |
-| MLS ciphersuite (`jig-mls/src/lib.rs`, `delivery.rs`) | One constant, `CIPHERSUITE` (0x0001), enforced by `require_ciphersuite` (#303) | In MLS, yes; in the jig registry, no: `mls` names no ciphersuite |
+Two of the NIST post-quantum finalists were broken outright in 2022, after years of public
+analysis:
 
-The spec's [Crypto Primitives](../src/crypto.md) chapter sketches agility as `ed25519:v1:`
-key strings. No code implements that sketch, and this JEP replaces it.
+- **Rainbow** (multivariate signatures): Beullens, "Breaking Rainbow Takes a Weekend on a
+  Laptop", [IACR ePrint 2022/214](https://eprint.iacr.org/2022/214).
+- **SIKE** (isogeny key exchange): Castryck and Decru, "An efficient key recovery attack on
+  SIDH", [IACR ePrint 2022/975](https://eprint.iacr.org/2022/975).
+
+ML-KEM and ML-DSA both rest on module lattices. A structural break in lattices would break
+jig's confidentiality and its operational signatures together. This JEP therefore puts the
+identity root on a different assumption: SLH-DSA, whose security rests only on its hash
+function. A lattice break would still be a disaster, but identities could survive it and
+delegate new keys.
+
+## Goals
+
+- Every signature, key exchange and AEAD in jig 0.3 is post-quantum or 256-bit symmetric.
+- An identity keeps its DID through rotation of its operational keys and of its root.
+- One ciphersuite, one signature algorithm per role, and nothing to negotiate down to.
+
+## Non-goals
+
+- **Reading 0.2.** 0.3 does not read 0.2 identities, channels or history, and nothing
+  migrates from a 0.2 DID (section 2.4).
+- **Building primitives.** jig builds no KEM, signature scheme, AEAD or MLS implementation.
+  Its code is the registry, the gates, the encodings and the vectors.
+- **Hash agility.** BLAKE3-256 stays. Grover's algorithm gives at most a square-root
+  speed-up against preimages, which leaves a 256-bit hash with ample margin, and CIDs
+  already carry a multihash code.
 
 # Specification
 
@@ -103,341 +103,642 @@ has:
 - a 16-bit `alg` code;
 - its COSE algorithm value;
 - its public-key and signature sizes;
-- a status: `active`, `verify-only` or `refused`;
+- its role: `root`, `operational`, or both;
+- a status: `active` or `refused`;
 - the JEP that added it.
 
-| Identifier | `alg` | COSE | Status | DID form |
-| --- | --- | --- | --- | --- |
-| `ed25519` | 1 | -8 (EdDSA) | active | `z` (section 2.1) |
-| `ed25519+ml-dsa-65` | reserved | composite, per the IETF LAMPS composite-signature work once it has a code point | not registered | `k` (section 2.2) |
-| `ml-dsa-65` | reserved | the COSE registry's ML-DSA-65 value | not registered | `k` |
+| Identifier | `alg` | COSE | Public key | Signature | Role | Status |
+| --- | --- | --- | --- | --- | --- | --- |
+| `ed25519` | 1 | -8 (EdDSA) | 32 | 64 | — | refused |
+| `slh-dsa-sha2-256s` | 2 | the COSE registry's SLH-DSA-SHA2-256s value | 64 | 29,792 | root | active |
+| `ml-dsa-87` | 3 | the COSE registry's ML-DSA-87 value | 2,592 | 4,627 | operational; root under the kill rule (section 2.3) | active |
+
+Sizes are in bytes, from FIPS 204 and FIPS 205. The COSE values are fixed with the test
+vectors.
 
 Rules:
 
-1. **A verifier MUST take the algorithm from the signer's DID.** It MUST check that the
-   object's own algorithm field, where it has one (the COSE `alg`), names the same
-   algorithm, and refuse the object if not. An algorithm field is never a reason to try
-   another algorithm.
-2. **An unregistered, reserved or `refused` algorithm is refused** (fail closed), the same
-   way an unregistered suite is.
-3. **A `verify-only` algorithm** still verifies objects already signed. A server MUST NOT
-   accept a new block, link or attestation from a DID whose algorithm is `verify-only`,
-   except a key link away from that DID (section 3.2). Moving an algorithm to `verify-only`
-   takes a JEP and a release note; it is never a flag day for reading history.
-4. **Strict verification.** Every algorithm's verification MUST be its strict form. For
-   ed25519 that means refusing non-canonical points and S values (`verify_strict` in
-   ed25519-dalek). Today the welcome, peer-proof, block, TLS-binding and admission-proof
-   checks use the non-strict form, and they move to strict when their successors land
-   (section 3). COSE objects, receipts and request proofs (`jig-request-auth-v2`, JEP-0015
-   §8) verify strictly today.
-5. **Composite keys verify every component.** A composite signature verifies only if every
-   component signature verifies over the same message (AND, never OR).
+1. **A verifier MUST take the algorithm from the signer's key**: for a root signature, the
+   root that signed it, as established by the DID and the rotation chain (section 2.3), so
+   the DID's `alg` for root 0 and the rotation's algorithm for every later root; for an
+   operational signature, the delegation (section 2.2). It MUST check
+   that the object's own algorithm field, where it has one, names the same algorithm, and
+   refuse the object if not. An algorithm field is never a reason to try another algorithm.
+2. **An unregistered or `refused` algorithm is refused** (fail closed). `ed25519` keeps its
+   code so that a `z` DID or an `alg` of 1 is refused by name, not by accident.
+3. **A role is enforced.** A root key signs only delegations and root rotations. An
+   operational key signs everything else and never a delegation.
+4. **Strict verification.** Every verification is the algorithm's strict form, including
+   the FIPS 204 bound checks on the hint and on the norm of the signature. A signature has
+   exactly one valid encoding: hint indices are strictly increasing, with no duplicates.
+   CVE-2026-24850 (section 6) is the concrete case: a release candidate of the `ml-dsa`
+   crate accepted duplicate hint indices, so one signature had more than one valid
+   encoding.
+5. **Context strings.** ML-DSA and SLH-DSA signatures use the FIPS 204 / FIPS 205 pure
+   form with an empty context. Domain separation comes from jig's domain strings inside the
+   signed payload, as it does today.
 
-Adding an algorithm takes a JEP that gives its entry, its test vectors and the adoption
-evidence in section 6.
+Adding an algorithm, or making one `active`, takes a JEP that gives its entry, its test
+vectors and the evidence in section 6.
 
-## 2. DID forms
+## 2. Identity
 
-### 2.1 The ed25519 form (unchanged)
-
-`did:jig:z` followed by 52 characters of lowercase unpadded base32 (RFC 4648) of the 32-byte
-public key. This form means `ed25519` and nothing else, now and later. The `z` is a jig
-sigil, not a multibase prefix.
-
-### 2.2 The key-hash form
-
-For every algorithm other than ed25519:
+### 2.1 The DID
 
 ```text
-did:jig:k<base32-lowercase-nopad( alg (u16, big-endian) || BLAKE3-256( "jig-did-key-v1" || alg || public_key ) )>
+did:jig:k<base32-lowercase-nopad( alg (u16, big-endian)
+                                || BLAKE3-256( "jig-did-key-v1" || alg || root_pk || next ) )>
 ```
 
-- The identifier is 55 characters after `did:jig:k`, whatever the key's size. An ML-DSA-65
-  public key is 1,952 bytes, and a DID that spelled it out would be about 3,100 characters.
-- The algorithm is readable from the DID without fetching anything.
-- A verifier needs the public key itself. Every signed object from such a DID carries it
-  (section 3.1), and the verifier MUST recompute the hash and compare it with the DID before
-  verifying the signature.
-- An implementation that does not know the `k` sigil refuses the DID. Today's
-  `did.rs` already refuses any sigil but `z`, so old clients fail closed.
+- `alg` is the root algorithm, `root_pk` is the first root public key, and `next` is the
+  32-byte commitment to the next root key (section 2.3).
+- The identifier is 55 characters after `did:jig:k`. A DID that spelled out the key would
+  be about 100 characters for SLH-DSA and 4,000 for ML-DSA-87; the hash keeps DIDs one size
+  whatever the root algorithm.
+- The `z` form (`did:jig:z`, an ed25519 key) is refused (section 2.4).
+- The domain string and the `alg` inside the hash keep two algorithms from ever sharing a
+  DID.
 
-The domain string and the `alg` inside the hash keep two algorithms from ever sharing a
-DID, even if their key encodings collide.
+### 2.2 Root and operational keys
 
-## 3. How each artefact moves
+The root key signs one kind of object, a **delegation**: a COSE_Sign1 with domain
+`jig-key-delegation-v1` whose payload names:
 
-### 3.1 COSE objects: no new format
+- the DID;
+- the root key's sequence number (section 2.3);
+- the operational public key and its algorithm (`ml-dsa-87`);
+- the operational key's purpose: `sign` (blocks, records and every other signature) or
+  `mls` (the MLS leaf signature key, section 4.3);
+- an issue time, and optionally an expiry;
+- the hashes of operational keys it revokes.
 
-Receipts, key links, naming objects, contract messages, `ingest` records, policies,
-evidence bundles and refusals are already COSE.
+Everything else is signed by an operational key. A signed object names its operational key
+by the BLAKE3-256 hash of the delegation, not by carrying the key. A verifier fetches the
+delegation once, checks it against the DID's current root, and caches it.
 
-- **Algorithm.** Each signature's protected header carries the registry's COSE `alg` for the
-  signer's algorithm, in place of the fixed `{1: -8}`.
-- **Public key.** For a `k` DID, the protected header also carries the public key, under a
-  jig header label this JEP reserves in the private-use range (`jig-pk`). The value is
-  fixed with the test vectors. The key is in the protected header, so the signature covers it.
-- **Domain strings do not change.** A domain names what an object means, not how it is
-  signed, so `jig-block-receipt-v1` signed with ML-DSA is still `jig-block-receipt-v1`.
-- **Parsing.** `cose.rs` stops refusing every `alg` but `-8`. It accepts any registered
-  algorithm that matches the signer's DID (section 1, rule 1).
+Delegations are served:
 
-### 3.2 Key links: the migration mechanism
+- by the identity's home server, at a well-known path keyed by DID;
+- by any server that stores an object the key signed, alongside that object, so a reader
+  never needs the signer's home server to be online;
+- in the handshake, for the server's own identity (section 3.2).
 
-A key link (JEP-0012) is how a DID moves to another algorithm. The old key signs first and
-the new key signs second, each with its own algorithm in its own COSE_Signature. The link's
-payload is unchanged: `old` and `new` are DID strings of any registered form.
+A delegation is about 32.5 KB with an SLH-DSA root: a 29,792-byte signature, a 2,592-byte
+key, and fields. It is fetched once per operational key, not once per object.
 
-- **Order of migration.** A holder SHOULD link its ed25519 DID to a composite
-  `ed25519+ml-dsa-65` DID while ed25519 is still sound. A link signed only by a key that can
-  no longer be trusted proves nothing.
-- **After a migration.** A verifier that has pinned the new DID MUST NOT follow a later link
-  away from the old DID. JEP-0012's fork rule already keeps such a link as evidence of a
-  stolen key, and after migration it is exactly what a quantum forger would produce.
-- **Each audience moves through its own link**, as JEP-0012 specifies:
-  - a channel's roles and membership: a `key-link` block;
-  - a name at a nameserver: `/v1/rotate` with an alias link;
-  - a contact;
-  - a server's own identity: the `public` audience, served as the chain in the welcome and at
-    `/.well-known/jig`.
+**Revocation.** A new delegation that lists an old operational key's hash revokes it.
+Revocation cannot rest on a time the signer chose, because whoever stole the key can date a
+forgery before the revocation. So validity is anchored to evidence the signer does not
+control:
 
-  None of these needs a new record kind. The chain limit of 16 links is unchanged.
+- An object signed by a revoked key stays valid only if a server receipt or `ingest` record
+  for the object is included in a witnessed checkpoint (JEP-0009 rule 33, counted at the
+  ruleset's `witness_threshold`) whose group time is earlier than the group time of the
+  first witnessed checkpoint that includes the revoking delegation. A position in an
+  unwitnessed log, or one compared across two logs, is not evidence. A checkpoint from a log
+  with no witnesses (`witness_threshold` of 0) is not witnessed for this purpose, since its
+  time is its owner's.
+- Every other object signed by a revoked key is refused, whatever time it claims.
+- An object that was accepted before the revocation and has no such evidence is refused
+  when it is next verified. A holder who revokes a key accepts that cost.
 
-### 3.3 Signatures outside COSE: versioned successors
+### 2.3 Root rotation and the kill rule
 
-Each of these gets a successor that is a COSE_Sign1 over deterministic CBOR, with a new
-domain string. A `z` DID MAY use either version while the old one is accepted. A `k` DID MUST
-use the successor.
+**Pre-rotation.** Each root key commits to its successor, as in pre-rotation schemes
+(KERI is the best-known). `next` is `BLAKE3-256("jig-next-root-v1" || alg' || root_pk')`
+for the next root key. A **root rotation** is a COSE_Sign1 with domain `jig-root-rotation-v1`.
+It is signed by the current root, carries the next root's public key and algorithm,
+which MUST hash to the current `next`, and carries a new `next` for the key after that.
+It also carries `compromised`, a boolean that says whether the holder considers the root it
+supersedes stolen, and `keep`, a list of delegation hashes signed by that root that stay
+valid when `compromised` is true (item 3 below). `keep` MUST be empty when `compromised` is
+false.
 
-| Today | Successor | Also fixes |
+The point is that a stolen current root key cannot rotate the identity to an attacker's key:
+the attacker would also need the next key, which the holder keeps offline and has never
+used. The root's sequence number counts rotations, and every delegation names the sequence
+number of the root that signed it. A rotation may change the algorithm, which is how a root
+moves off ML-DSA-87 under the kill rule, or off a broken SLH-DSA parameter set.
+
+**Root freshness.** Pre-rotation protects the future, not a verifier's stale view of the
+present. A verifier that has not seen rotation N would accept delegations signed by a root
+the holder has already rotated away from, possibly because it was stolen. So:
+
+1. **Rotations and delegations are logged.** Each identity's root rotations and delegations
+   form an append-only log, ordered by sequence number. The identity's home server serves it
+   at a well-known path keyed by DID. Servers and nameservers also enter rotations and
+   delegations they see in their transparency logs (JEP-0009), so the current sequence can
+   be learned from witnesses as well as from the home server.
+2. **Sequence numbers only go up.** Once a verifier has seen rotation N, it refuses every
+   rotation that does not extend the chain it holds. A delegation signed by an earlier root
+   k < N is accepted only if it is included in a witnessed checkpoint whose group time is
+   earlier than the group time of the first witnessed checkpoint that includes rotation
+   k + 1, the rotation that superseded its root. Every other delegation from a superseded
+   root is refused.
+3. **Rotation does not revoke, unless it says so.** A delegation that passes item 2 stays
+   valid after later rotations, and so do the objects that name it, until a delegation
+   revokes its key (section 2.2). A rotation MAY mark the root it supersedes as compromised.
+   Every delegation signed by that root is then revoked, except those the rotation lists by
+   hash in `keep`. Objects signed under a delegation so revoked are refused, whatever
+   evidence of time they carry; the evidence rule of section 2.2 does not apply to them. A
+   holder who leaves a legitimate delegation out of `keep` loses the objects signed under
+   it. A holder who rotates because a root was stolen marks it compromised, and does not
+   have to find each delegation the thief signed.
+4. **Refresh before first use.** Before a verifier accepts a delegation it has not seen
+   before, it refreshes the identity's root state from the newest witnessed checkpoint
+   (JEP-0009) it can obtain of a transparency log that carries the identity's rotations. The
+   checkpoint MUST be consistent with, and no older than, any checkpoint of that log the
+   verifier already holds. The home server's log counts only through its witnessed
+   checkpoints. A verifier that cannot establish that it holds the newest witnessed state it
+   can obtain falls under item 5.
+5. **Residual risk.** A verifier that can reach no witnessed source can only check a
+   delegation against the newest root state it already holds. If that state is stale, it
+   can accept a delegation from a superseded root. Such a verifier MUST treat the result
+   as provisional, MUST show it as such, and re-verifies once it can refresh. This applies
+   whenever item 4 cannot be met, not only when no witnessed source is reachable. A provisional
+   delegation is good for display only: it MUST NOT authorise a change of state.
+
+**The kill rule.** If no SLH-DSA implementation has passed the gate in section 6 when 0.3
+is cut, the root algorithm is `ml-dsa-87`, and the DID's `alg` says so. The DID form,
+delegations and rotations are unchanged. A later rotation can move the root to SLH-DSA once
+an implementation passes. The diversity argument above is lost until then, and the release
+note says so.
+
+**Parameter set.** `slh-dsa-sha2-256s`:
+- Category 5, the same as ML-DSA-87 and ML-KEM-1024, so the root is not the weakest link.
+- The "small" variant (29,792-byte signatures, slow signing) rather than the "fast" one
+  (49,856-byte signatures). The root signs rarely, so a slow signature costs nothing that
+  matters, and the signature is fetched by every verifier.
+- SHA2 rather than SHAKE, so the root shares neither its assumption nor its hash function
+  with ML-DSA, which is built on SHAKE.
+
+**The case for a separate root, and its cost.** This section argues the case and its
+cost. In favour:
+- The DID outlives its operational keys. A lost device or a leaked key is revoked and
+  replaced without a new identity, without a key link, and without every contact re-pinning.
+- A lattice break leaves identities intact. Holders sign new delegations to whatever
+  replaces ML-DSA, under a root whose security does not depend on lattices.
+- The root can live offline, used only to delegate and rotate.
+
+Against:
+- **Size.** A 29,792-byte signature on every delegation, and 32.5 KB to fetch per
+  operational key.
+- **Speed.** SLH-DSA-256s signing takes on the order of a second on a laptop. That is fine
+  for a delegation but not for anything per-message, which is why the root signs nothing else.
+- **Complexity.** Two key levels, a delegation cache, revocation, rotation and pre-rotation
+  all add code where bugs can live, and objects can no longer be verified without the
+  delegation alongside them.
+- **A limited guarantee.** Diversity protects the identity, not the content. If ML-DSA
+  breaks, every ML-DSA signature becomes forgeable, past ones included. The root lets the
+  holder recover their DID; it does not make past signatures trustworthy.
+- **Implementation maturity.** SLH-DSA implementations are younger than ML-DSA ones, which
+  is why the kill rule exists.
+
+The simpler alternative is a single ML-DSA-87 key per DID, rotated by key link (JEP-0012).
+It is smaller and simpler, and it leaves identities with no fallback if lattices fall.
+
+### 2.4 No migration from 0.2
+
+0.3 refuses `z` DIDs, and nothing migrates from one by key link. A key link is only as
+strong as its weaker key, and under this posture an ed25519 signature can be forged. A link
+from a 0.2 DID to a 0.3 DID would let anyone who can forge ed25519 claim any 0.2 identity's
+standing. Every identity starts fresh at 0.3:
+
+- a new DID;
+- names re-registered under it (JEP-0004);
+- contacts re-established out of band, as for any new DID.
+
+Key links (JEP-0012) still exist in 0.3, between 0.3 DIDs. For 0.3 this JEP amends
+JEP-0012's envelope and its DID rule as follows, and leaves the rest of JEP-0012 (payload,
+`domain` `jig-key-link-v1`, audiences, chain and fork rules) unchanged:
+
+- `old`, `new`, and every DID the payload names are `k` DIDs (section 2.1) in their
+  canonical lowercase spelling. A `z` DID is refused.
+- Each of the two signatures is made by that side's operational key with purpose `sign`
+  (section 2.2): first `old`'s, then `new`'s.
+- Each signature's protected header is the COSE `alg` of `ml-dsa-87` (section 1) and the
+  signer's delegation hash under `jig-kid` (section 3.1), and nothing else. Its unprotected
+  header is an empty map. `jig-kid` takes the place of JEP-0012's "no `kid`" rule.
+- Each signature is ML-DSA-87 over the `Sig_structure` with context `"Signature"`, the empty
+  body protected header, the signature's protected header, empty external AAD and the
+  payload, as JEP-0012 specifies for Ed25519, using the pure form with an empty FIPS 204
+  context (section 1, rule 5).
+- A verifier checks each signer's delegation against that DID's root (sections 2.2 and 2.3)
+  before it checks the signature.
+
+## 3. Signed artefacts
+
+### 3.1 COSE everywhere
+
+Every signed object in 0.3 is a COSE_Sign1 (or COSE_Sign for multiple signers) over
+deterministic CBOR:
+
+- the protected header carries the operational algorithm's COSE `alg`;
+- it also carries the signer's delegation hash, under a jig header label in the private-use
+  range (`jig-kid`), fixed with the test vectors;
+- domain strings name what an object means, and keep their names where the meaning is
+  unchanged.
+
+The 0.2 objects that were raw signatures get COSE successors:
+
+| 0.2 | 0.3 |
+| --- | --- |
+| Welcome `jig-handshake-welcome-v2` | `jig-handshake-welcome-v3` |
+| Peer proof `jig-handshake-peer-v1` | `jig-handshake-peer-v2` |
+| TLS binding `jig-tls-binding-v1` (static, over the certificate) | `jig-tls-binding-v2` (per connection, over the TLS exporter; section 5.3) |
+| Request proof `jig-request-auth-v2` | `jig-request-auth-v3` (section 3.3) |
+| Block signature (no domain string) | `jig-block-sig-v1`, signing the bundle's CID |
+| Admission proof `jig-admission-v2` | `jig-admission-v3` |
+
+Receipts, key links, naming objects and attestations, contract messages, `ingest` records,
+operator and program policies, evidence bundles and the handshake refusal are already COSE.
+They change only their `alg` and gain `jig-kid`. A 0.3 parser accepts no 0.2 version of any
+of them.
+
+### 3.2 Sizes and budgets
+
+One ML-DSA-87 signature is 4,627 bytes. With its COSE framing and a 32-byte `jig-kid`, a
+signed object grows by about 4.7 KB per signer over its payload.
+
+| Object | Signers | Signature overhead |
 | --- | --- | --- |
-| Welcome `jig-handshake-welcome-v2` | `jig-handshake-welcome-v3`, the same fields as a CBOR map | strict verification |
-| Peer proof `jig-handshake-peer-v1` | `jig-handshake-peer-v2` | strict verification |
-| TLS binding `jig-tls-binding-v1` | `jig-tls-binding-v2` | strict verification |
-| Request proof `jig-request-auth-v2` | `jig-request-auth-v3`, a COSE_Sign1 of the same fields | `v2` (JEP-0015 §8) already binds the signer's DID and the audience, and is verified strictly; `v3` moves it to COSE |
-| Block signature (no domain) | `jig-block-sig-v1`, signing the bundle's CID | domain separation; strict verification |
-| Admission proof `jig-admission-v2` | `jig-admission-v3` | strict verification |
+| Block | author, then a receipt per server that stores it | 4.7 KB + 4.7 KB per receipt |
+| Key link | both sides | 9.4 KB |
+| Attestation | nameserver | 4.7 KB |
+| Welcome | server, carrying its delegation | 4.7 KB + 32.5 KB once per connection |
+| Request proof | client | 4.7 KB per request |
 
-The handshake advertises which successors a server accepts, in its capabilities
-(JEP-0002), and a client uses the newest version both sides support. A server MUST NOT
-accept an old version from a `k` DID. Each old version is retired, and becomes refused, by a
-later JEP, never by this one.
+- `MAX_BUNDLE_BYTES` (1.5 MiB) keeps its meaning: the payload a block may carry.
+- `ENVELOPE_OVERHEAD_BYTES` (64 KiB) is re-derived from the signature budget. It covers
+  the author's signature and the receipts a block can carry at once, and it is checked
+  before parsing.
+- Delegations never travel inside a block. They are referenced by hash and fetched (section
+  2.2), so a block does not carry 32.5 KB of root signature.
 
-Larger signatures need room:
-- A request proof travels in an HTTP header, and an ML-DSA-65 signature is 3,309 bytes before
-  base64. Request proofs from `k` DIDs MAY travel in the request body instead, and the
-  successor fixes where.
-- `MAX_BUNDLE_BYTES` and `MAX_ENVELOPE_BYTES` keep their meaning. The envelope overhead
-  constant grows to fit the largest registered signature and public key.
+### 3.3 Request proofs leave the headers
+
+A 0.2 request proof is a set of `x-jig-*` headers, among them a 64-byte signature. At 0.3
+the signature alone is 6,172 characters of base64, before the rest of the proof. Many proxies
+and servers limit a header line or the whole header block to 8 KiB, so the proof would fail
+in ways that depend on what sits in front of a server.
+
+`jig-request-auth-v3` therefore travels in the body:
+
+- An authenticated request has content type `application/jig-signed+cbor`. The body is a
+  CBOR array of two elements: the proof (a COSE_Sign1) and the original body's bytes.
+- The proof's payload carries the fields `v2` signs today (method, path and query, the
+  signer's DID, the audience server's DID, the HLC time and the nonce), plus `jig-kid` and
+  the BLAKE3-256 of the original body.
+- A request that had no body (an authenticated read) is sent as a `POST` to the same path,
+  with an empty original body.
+- This costs about 4.7 KB per request and turns authenticated reads into `POST`s. An
+  alternative is an open question (below).
+- The server verifies the proof before it parses the original body, and applies its size
+  cap to the whole envelope first.
 
 ### 3.4 Proof-of-work
 
-The puzzle binds the verifier and subject **DID strings** and their actions (JEP-0008). It
-signs nothing and depends on no key algorithm, so it does not change. The only rule: a
-`k` DID is hashed as its full DID string, like any other.
+The puzzle (JEP-0008) binds the verifier and subject DID strings and their actions. It
+signs nothing and depends on no key algorithm, so it is unchanged. The signed binding that
+carries a solution is the admission proof, which moves to `jig-admission-v3` above.
 
-### 3.5 Attestations by nameservers and servers
+## 4. MLS
 
-A nameserver's attestation binds an alias to a DID and is signed by the nameserver's DID. Each
-side moves independently:
-- **The subject moves** by an alias link (section 3.2), and the nameserver re-attests under
-  the new DID.
-- **The nameserver moves** by a `public` key link, which clients follow like a server's.
-  Clients follow nameservers' links once nameservers serve them; today they serve none.
+### 4.1 One ciphersuite
 
-Attestations signed before a move stay verifiable for as long as their algorithm is not
-`refused`.
-
-## 4. MLS ciphersuites
-
-### 4.1 Registration
-
-A post-quantum or hybrid MLS ciphersuite is registered as **its own suite entry**, as
-JEP-0001 already allows. Each entry names exactly one RFC 9420 ciphersuite code point.
-
-| Suite | MLS ciphersuite | Status |
+| jig suite | MLS ciphersuite | Code point |
 | --- | --- | --- |
-| `mls` | 0x0001, `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` | implemented |
-| `mls-pq-…` | a code point that draft-ietf-mls-pq-ciphersuites assigns, once it does | reserved, not registered |
+| `mls-pq` | `MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87` | none assigned yet; openmls uses 0x0907 provisionally |
+| `mls` | `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` (0x0001) | refused |
 
-`mls` keeps meaning 0x0001. It never comes to mean a set of ciphersuites, because a channel
-pinned on `mls` must not later accept another one. The registration JEP for a new entry
-gives what JEP-0001 asks of every suite:
-- operator confidentiality and faithful delivery;
-- conformance vectors in `repos/jig-spec/vectors/suites/`;
-- the evidence in section 6.
+- **SHA-384, not SHA-512.** An early revision of the draft named this suite with SHA-512.
+  The current revision,
+  [draft-ietf-mls-pq-ciphersuites-06](https://datatracker.ietf.org/doc/html/draft-ietf-mls-pq-ciphersuites-06)
+  (July 2026), names it with SHA-384 and lists its code point as TBD11: IANA has assigned no
+  value yet. openmls_traits 0.6 carries both variants behind its
+  `draft-ietf-mls-pq-ciphersuites` feature, at provisional values: 0x0906 for the SHA-512
+  variant and 0x0907 for the SHA-384 one. jig uses the SHA-384 suite.
+- **The registry maps names to code points.** jig's suite registry (JEP-0001, D13) maps the
+  jig name `mls-pq` to one code point: 0x0907 until IANA registers one, then the registered
+  value. Moving from the provisional value to the registered one is a registry change and a
+  vector change, not a protocol change. 0.3 builds MUST pin the value the jig registry names
+  and MUST NOT accept the library's other provisional values.
+- `require_ciphersuite` (#303) compares against `mls-pq` and refuses every other
+  ciphersuite before running any of its crypto, for group infos, key packages and welcomes
+  alike. The ungated path #303 documents (an inline Add verified in its own ciphersuite) is
+  closed in 0.3, so no classical crypto runs at all.
 
-### 4.2 Allowing a suite per channel
+Sizes: an ML-KEM-1024 encapsulation key and ciphertext are 1,568 bytes each. Key packages,
+welcomes and commits grow accordingly, and the key-package and commit size caps are
+re-derived from them.
 
-Nothing about choosing a suite changes:
-- A channel's suite is fixed by its creation block (JEP-0001).
-- The creator chooses from the suites the server advertises in its signed welcome.
-- Restricted channels and DMs MUST use an operator-confidential suite (D25). Any registered
-  MLS entry qualifies.
-- A federation contract fixes the channel's suite, and a server that cannot speak it is
-  refused (JEP-0005, D12).
+### 4.2 Choosing a suite
 
-What changes in the implementation:
+Every channel is `mls-pq`, and every restricted channel and DM was already required to be
+operator-confidential (D25). A server advertises `mls-pq` in its welcome, and a federation
+contract names it (JEP-0005, D12). A server that cannot speak it is refused.
 
-1. **The ciphersuite gate takes the channel's ciphersuite.** `require_ciphersuite` (#303)
-   compares against the channel's registered ciphersuite instead of the `CIPHERSUITE`
-   constant. It still refuses every other ciphersuite **before** running any of its crypto,
-   for group infos, key packages and welcomes alike. The one ungated path #303 documents (an
-   inline Add verified in its own ciphersuite) MUST be closed before a second ciphersuite is
-   registered, because it would then run crypto the channel never chose.
-2. **Key packages are per ciphersuite.** A client publishes key packages for each
-   ciphersuite it supports, and the key-package route takes the ciphersuite as a parameter.
-3. **The server's delivery service** validates commits in the channel's ciphersuite. It needs
-   only public-state operations in that ciphersuite, so it never holds the new KEM's secret
-   keys.
-4. **The suite registry's properties** (`jig-core/src/suite.rs`) are per entry, as they are
-   today. The test-only `test-aead` suite already exercises a second entry through the
-   registry (#165).
+### 4.3 The MLS leaf key
 
-### 4.3 Signatures inside MLS
+The MLS leaf's signature key is an operational key with purpose `mls`, delegated by the
+root (section 2.2). The credential carries the DID and the delegation's hash, and a member
+checks the delegation before accepting a leaf. This separates the leaf key from the identity
+key, which also answers JEP-0001 open question 4 (multi-device, and rotation without
+rejoining): a device is a delegation, and rotating it is a new delegation and a leaf update.
 
-An MLS ciphersuite fixes its signature scheme, and in jig the leaf's signature key **is** the
-DID's key. Two cases follow.
+## 5. Symmetric cryptography, hashes and transport
 
-- **A post-quantum KEM with ed25519 signatures.** The X25519 + ML-KEM hybrid suites with
-  Ed25519 signatures change nothing about identity. OpenMLS's experimental X-Wing suite is one
-  (`MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519`). This is the first step, and it answers
-  harvest-now-decrypt-later on its own.
-- **Post-quantum signatures.** draft-ietf-mls-pq-ciphersuites pairs its ML-DSA suites with
-  post-quantum KEMs only. Using them needs the leaf key to be an ML-DSA key. That requires one
-  of two things:
-  - the member's DID has moved to a `k` DID whose algorithm the ciphersuite uses; or
-  - the MLS leaf key is separated from the DID key, with a DID-signed binding in the
-    credential.
+### 5.1 Keys, AEADs and hashes
 
-  Separating the leaf key also answers JEP-0001 open question 4 (multi-device, and rotation
-  without rejoining). This JEP requires that one of the two is specified before a
-  post-quantum-signature ciphersuite is registered. It leaves the choice to the identity
-  lifecycle design.
+The rule is **256-bit symmetric keys everywhere**. Under Grover's algorithm a 256-bit key
+keeps at least 128 bits of security against a quantum search.
 
-## 5. Order of work
+- **AES-256-GCM is the AEAD for every protocol use.** The only AES-128 in jig 0.2 is
+  inside MLS ciphersuite 0x0001, which 0.3 refuses.
+- **Local storage keeps XChaCha20-Poly1305.** Its keys are already 256 bits. Key files and
+  sealed blobs are encrypted under random nonces, and XChaCha20's 192-bit nonces suit random
+  nonces better than AES-GCM's 96-bit ones.
+- **Hashes stay BLAKE3-256.**
+- **Identifiers derived from a hash keep at least 128 bits, and preferably the full 256.**
+  This covers every name, slug or key derived from a digest and compared for identity. A
+  digest shortened only to name a local file is not an identifier in this sense.
 
-None of these steps is a flag day. Each one adds something, and old forms keep working until
-a later JEP retires them.
+### 5.2 Key exchange
 
-| Step | What | Gate |
-| --- | --- | --- |
-| A | The registry (section 1), strict verification, the successors in section 3.3, and parsers that take the algorithm from the DID. Nothing changes algorithm yet | **Before GA** (DJ, 2026-10-25), as hardening of ed25519 |
-| B | Register a hybrid post-quantum-KEM MLS suite with ed25519 signatures (section 4.3, first case) | After GA, once a candidate meets section 6 |
-| C | Register `ed25519+ml-dsa-65` and the `k` DID form; holders migrate by key link | After GA, once an ML-DSA implementation meets section 6 |
-| D | Separate the MLS leaf key from the DID key, or require `k` DIDs for post-quantum-signature suites; then register one | After C |
-| E | Move `ed25519` to `verify-only` for new registrations, by ruleset or server policy first, by JEP last | When the threat is concrete |
+TLS to a jig endpoint carries content-bearing and authenticated requests only over a key
+exchange that includes ML-KEM.
 
-## 6. Adoption criteria
+- A jig client MUST negotiate ML-KEM and fail closed if it cannot: no fallback to a
+  classical group, and no retry without it.
+- A jig endpoint MAY complete a classical handshake. On such a connection it MUST refuse
+  every request except: its health route, its public documents (its well-known documents
+  and the hash-addressed rulesets it declares), its unauthenticated metrics, and a
+  bridge's inbound webhook whose content already crossed classical transport. It refuses with the error code `POST_QUANTUM_REQUIRED`.
+- A request whose key exchange the endpoint cannot see (plaintext, or TLS terminated in
+  front of it) counts as classical. The exceptions are a loopback-only plaintext listener
+  with no forwarding in front, and an operator's explicit statement that a
+  post-quantum-enforcing terminator is in front, in which case that terminator carries this
+  rule.
 
-jig adopts a suite, an algorithm or an implementation only when all of these hold:
+The implementation is on `feat/pq-transport`, which covers key exchange only and defers to
+this section for authentication.
 
-1. **A stable identifier.** An IANA code point from a published RFC, or from an IETF
-   working-group draft on the Standards Track whose code points the working group has fixed.
-   Private-use or expired-draft code points are only for test builds.
-2. **A released implementation in the library jig already uses.** The suite ships as a
-   supported feature of openmls, or of whatever library replaces it by then, and not as an
-   experimental flag.
-3. **A vetted crypto provider.** The primitives come from a provider that is formally
-   verified or has had a published audit, with constant-time claims for the operations that
-   touch secrets.
-4. **Interoperability.** Vectors from the specification or another implementation pass,
-   alongside jig's own conformance vectors.
-5. **jig wrote none of the cryptography.** jig's code is the glue: the registry entry, the
-   gate, the suite properties and the vectors.
+### 5.3 Server authentication
 
-Where the candidates stand on 2026-10-25:
+A post-quantum key exchange keeps a passive recorder out. It does not stop an active
+impersonator, who can complete a post-quantum key exchange with the client as well as the
+real server can. That is stopped only by authenticating the server, and in 0.2 that rests on
+two classical signatures:
 
-| Candidate | What it is | Meets the bar? |
-| --- | --- | --- |
-| draft-ietf-mls-pq-ciphersuites-06 (July 2026) | MLS working-group draft, now Standards Track. ML-KEM suites, X25519 and NIST-curve hybrids, and ML-DSA-signature suites paired with post-quantum KEMs | Not yet: a draft, not an RFC. The target for steps B and D |
-| OpenMLS X-Wing suite | Experimental suite on libcrux's ML-KEM and X25519, at non-IANA code point 0x004D, from an expired individual draft | No: not IANA-registered, and it will be superseded by the working group's suites. Useful to test step B's plumbing |
-| liboqs (Open Quantum Safe) | C library of post-quantum algorithms for prototyping | No, as a production provider. Usable for test vectors and experiments |
-| saorsa-labs/saorsa-mls | "MLS-inspired" library with post-quantum primitives | No: it describes itself as not for production use, and it is not RFC 9420 |
+- the server's TLS certificate, which is classical whether it is self-signed or from the
+  WebPKI; a jig server's is self-signed, with a P-256 key;
+- the server's ed25519 DID signs a binding to that certificate (`jig-tls-binding-v1`),
+  published at `/.well-known/jig`.
+
+Under this posture both can be forged. Moving only the binding to ML-DSA would not be
+enough: a static binding vouches for the certificate's key, and a broken P-256 gives up the
+real certificate's private key, which then passes the binding.
+
+0.3 therefore authenticates the server above TLS, per connection, and relies on the
+certificate for nothing:
+
+1. **Exporter.** After the TLS handshake, both sides derive 32 bytes from the TLS exporter
+   (RFC 5705 / RFC 8446 §7.5) with the label `EXPORTER-jig-channel-binding` and an empty
+   context. The value is unique to this connection and to its key exchange.
+2. **Server proof.** The server proves the connection with `jig-tls-binding-v2`, a
+   COSE_Sign1 by its ML-DSA-87 operational key whose payload is the exporter value, the
+   server's DID and the delegation's hash (`jig-kid`). The server's delegation travels with
+   it the first time.
+3. **Client check, first.** The client sends nothing (no request proof, no body) until
+   `jig-tls-binding-v2` has verified on that connection. Its first request on a connection
+   fetches that proof and carries no credentials, request proof or content. The client verifies the
+   delegation against the DID it expects, and the signature over its own exporter value. It
+   sends nothing else on that connection until the check passes, and on failure it closes
+   the connection.
+4. **No early data.** TLS 0-RTT is disabled for jig endpoints, since early data is sent
+   before the check.
+5. **Per connection.** A resumed or new connection has a new exporter value, and is checked
+   again.
+
+The certificate is then only a carrier: a client accepts whatever certificate the server
+presents, self-signed included, and an impersonator who holds the real certificate's key
+still cannot produce the proof without the server's ML-DSA-87 key.
+
+**Later.** ML-DSA X.509 certificates, specified by the IETF LAMPS working group, would move
+authentication into TLS itself. jig can adopt them once rustls supports them, through the
+gate in section 6. Until then the application-layer check is the authentication, and it
+stays as a second check afterwards.
+
+## 6. Implementation gate
+
+jig does not wait for each algorithm's RFC: FIPS 203, 204 and 205 already fix the
+algorithms. What jig needs is evidence that the code computing them is right. An
+implementation of ML-KEM, ML-DSA or SLH-DSA is adopted only when:
+
+1. **It passes the NIST known-answer vectors.** The ACVP vectors for FIPS 203, 204 and 205,
+   for every parameter set jig uses, run in jig's CI against the exact crate version jig
+   locks. Wycheproof vectors are run too, where they exist.
+2. **Verification is fuzzed.** Signature verification, decapsulation and every decoder of
+   keys, signatures and ciphertexts are fuzzed with malformed input, and differentially
+   against a second implementation. A disagreement fails the gate.
+3. **An audit is budgeted.** A third-party audit of the chosen crates, covering constant-time
+   behaviour of signing and decapsulation, is budgeted before 0.3.0 is cut. A finding that is
+   not fixed blocks the release.
+4. **Advisories are tracked.** `cargo deny` refuses any crate with an open advisory, as it
+   does today.
+
+The reason is recent. Two advisories against release candidates of the `ml-dsa` crate show
+how young these implementations are:
+
+- **RUSTSEC-2025-0144** (CVE-2026-22705, GHSA-hcp2-x6j4-29j7): a timing side channel in
+  signing.
+- **CVE-2026-24850** (GHSA-5x2r-hc65-25f9): verification accepted duplicate hint indices, so
+  one signature had more than one valid encoding. It affected v0.1.0-rc.2.
+
+Both are fixed in the 0.1.1 jig locks today. Neither is the kind of bug a known-answer
+vector finds: one is in timing, the other in what verification wrongly accepts. Fuzzing and
+an audit are there for those.
+
+The kill rule in section 2.3 applies the gate to the root: no passing SLH-DSA
+implementation means an ML-DSA-87 root.
+
+## 7. The 0.3 plan
+
+0.3.0 is one release, shipped together with the crate rename. It contains all of:
+
+1. The signature-algorithm registry (section 1), with `ed25519` refused.
+2. `k` DIDs, delegations, root rotation and pre-rotation (section 2). Key generation stays
+   in `jig_core::crypto`, the one sanctioned keygen path.
+3. COSE successors for every raw signature, and `jig-kid` on every COSE object (section
+   3.1).
+4. Re-derived size limits (section 3.2), and request proofs in the body (section 3.3).
+5. `mls-pq` as the only suite, the MLS leaf key as a delegated key, and the ciphersuite gate
+   with no ungated path (section 4).
+6. 256-bit keys everywhere and full-width hash identifiers, ML-KEM TLS that fails
+   closed, and per-connection server authentication over the TLS exporter (section 5).
+7. The gate (section 6) passing in CI for every primitive, and the audit booked.
+8. Test vectors for all of the above (below).
+9. The removal of every ed25519 and X25519 code path, including from `jig-mls`. 0.3 does
+   not read a 0.2 identity, block, receipt or channel.
 
 # Security Considerations (Zero-Trust)
 
 Threat-register rows: OP-03 (downgrade), OP-05 (content disclosure), OP-08 (key
 substitution), OP-02 (false handshake answers), ID-04 (keys at rest).
 
-- **Downgrade.**
-  - Algorithms: the algorithm comes from the DID, and a pinned DID cannot change algorithm,
-    so a server cannot downgrade one. Only a key link can, and that link is signed by the
-    holder.
-  - Suites: the suite comes from the channel's creation block, which the client pins. An
-    operator who advertises only `mls` keeps channels from being created under a post-quantum
-    suite, but cannot move an existing one. That is visible, as OP-03 already states.
-- **Algorithm confusion.** No verifier tries an algorithm because an object names it.
-  Section 1 rule 1 closes the class of attacks where a signature made for one algorithm is
-  verified under another.
-- **Migration timing.** A key link is only as strong as its weaker key at the moment it is
-  checked. A holder who migrates after ed25519 falls can be raced by a forger. The fork rule
-  makes the race visible but does not settle it. Step C has to happen early.
-- **Composite rather than pure post-quantum first.** `ed25519+ml-dsa-65` is at least as
-  strong as the stronger of the two, so adopting it cannot make an identity weaker than it is
-  today, even if ML-DSA or its implementation has a flaw.
-- **Size limits as denial of service.** Larger keys and signatures make bundles, receipts and
-  records bigger. Size caps are checked before parsing, as `jig-core/src/bundle.rs` already
-  does, and they rise only by the registered maxima.
-- **Keys at rest.** The `.jigkey` envelope seals a seed of any length. A composite key is
-  sealed as one seed from which both component keys are derived, or as two seeds in one
-  envelope. The registration JEP says which.
-- **Metadata.** A `k` DID carries the algorithm in the clear, so a holder's choice is
-  visible. That is accepted, as the DID itself already is.
+- **0.2 history.** Under this posture, 0.2 ciphertext recorded by anyone is exposed, and
+  0.2 signatures prove nothing. 0.3 cannot repair either. Holders should treat anything they
+  sent on 0.2 as readable by an adversary who recorded it.
+- **Downgrade.** No classical algorithm or suite is registered, so there is nothing to
+  downgrade to. The algorithm comes from the DID or the delegation, and the suite from the
+  channel's creation block, as before.
+- **Classical connections.** The requests an endpoint serves over a classical handshake
+  (section 5.2) serve no secret and accept no credential, apart from a bridge's inbound
+  webhook, whose content was already classical before it arrived.
+- **Server impersonation.** A post-quantum key exchange does not authenticate the server.
+  The per-connection proof over the TLS exporter does (section 5.3), and the client sends
+  nothing before checking it.
+- **Algorithm confusion.** No verifier tries an algorithm because an object names it
+  (section 1, rule 1), and roles are enforced (rule 3).
+- **Root compromise.** A stolen root key can sign delegations until the holder rotates.
+  A rotation that marks the old root compromised revokes every delegation it signed except
+  those the holder lists in `keep`, so the thief's operational keys stop being valid with
+  the rotation, wherever their delegations were logged (section 2.3, item 3). The refusal is
+  retroactive: objects signed under those keys are refused even if they were witnessed
+  before the rotation, because a compromised mark says the keys were never the holder's.
+  Listing every legitimate delegation in `keep` is the holder's responsibility; one left out
+  takes its objects with it.
+  Pre-rotation stops it from rotating the identity away from the holder. After the rotation,
+  verifiers refuse its new delegations once they hold the rotation. How soon that happens
+  depends on how fresh the witnessed checkpoint a verifier refreshes from is (section 2.3,
+  item 4), so it is bounded by witnessing, not immediate. A home server alone cannot hide a
+  rotation, because a verifier refreshes only from witnessed state. A verifier that cannot get witnessed
+  state is the residual risk named there.
+- **Backdated forgeries.** A stolen operational key can sign objects dated before its
+  revocation, and a server the thief runs can log them anywhere in its own log. They are
+  refused unless a witnessed checkpoint with an earlier group time than the revocation's
+  includes them (section 2.2). Neither the signer's clock nor a position in one server's log
+  counts. A holder who loses
+  both the current and the committed next root key has lost the identity.
+- **Delegation availability.** A reader that cannot fetch a delegation cannot verify the
+  objects that name it, and refuses them. That is why servers store each delegation
+  alongside the objects that name it.
+- **Lattice monoculture.** ML-KEM and ML-DSA share an assumption. The SLH-DSA root limits
+  what a lattice break costs to content and operational signatures, not identities (section
+  2.3). Under the kill rule it does not.
+- **Size limits as denial of service.** Every size cap is checked before parsing, as
+  `jig-core/src/bundle.rs` does today, and caps are re-derived from the registered sizes.
+- **Keys at rest.** The `.jigkey` envelope seals seeds of any length. The root key SHOULD be
+  sealed separately from operational keys, so that it can be kept offline. The next root key
+  MUST be stored apart from the current one, or pre-rotation protects nothing.
+- **Metadata.** The DID carries the root algorithm in the clear. That is accepted.
+
+# Open Questions
+
+1. **Per-session request authentication (for the author).** Section 3.3 signs every request, at
+   about 4.7 KB each, and makes authenticated reads `POST`s. The alternative is one
+   body-signed `jig-request-auth-v3` proof that establishes a session bound to the
+   connection's TLS exporter (section 5.3). Later requests on that connection would carry a
+   short symmetric MAC token in a header, keyed from the session. That makes the cost per
+   session instead of per request and keeps `GET`. It costs session state on the server, a
+   MAC key to derive and expire, and a rule for what a token may authorise without a fresh
+   signature.
+
+2. **A refused object inside a hash-linked history** (a channel's blocks, a key-link
+   chain). A revocation (section 2.2) or a compromised mark (section 2.3) can refuse an
+   object that later objects build on. How a reader shows the gap, and whether later objects
+   that build on it stay valid, is left to the 0.3 implementation.
 
 # Backwards Compatibility
 
-- **`z` DIDs, `mls` channels and every existing signed object stay valid.** Nothing in this
-  JEP changes how they are verified, except strict verification on the successors.
-- **An old client meeting a `k` DID refuses it** (fail closed). In a channel with members on
-  both forms, old clients cannot verify blocks from `k` members. So:
-  - a client SHOULD be upgraded before its contacts migrate;
-  - a server MAY refuse `k` DIDs until its ruleset says otherwise;
-  - the handshake capability (section 3.3) tells a client in advance.
-- **Old servers refuse channels created under a new suite** (JEP-0001: unknown suites are
-  refused), and a federation contract under a new suite is refused by servers that cannot
-  speak it.
-- **The `ed25519:v1:` sketch in `src/crypto.md` is superseded.** That chapter is updated when
-  this JEP is accepted.
+None. 0.3.0 is a flag day:
+
+- a 0.3 implementation refuses `z` DIDs, the `mls` suite, and every 0.2 signed object;
+- a 0.2 implementation refuses `k` DIDs, so the two cannot interoperate;
+- the handshake advertises the protocol version, so each side refuses the other at
+  connection time instead of partway through a channel.
+
+The `ed25519:v1:` sketch in `src/crypto.md` is superseded, and that chapter is rewritten
+when this JEP is accepted.
 
 # Reference Implementation
 
-None yet. Step A touches `jig-core` (`did.rs`, `cose.rs`, `crypto.rs`, `request_auth.rs`,
-`tls_binding.rs`, `admission_pow.rs`), `jig-pipeline` (`handshake.rs`, `ingest.rs`) and
-`jig-mls` (`delivery.rs`, `member.rs`, `credential.rs`). Key generation in
-`jig_core::crypto` is already the one sanctioned keygen path, and its comment says algorithm
-changes belong there.
+None yet. The 0.3 plan touches:
+- `jig-core`: `did.rs`, `cose.rs`, `crypto.rs`, `request_auth.rs`, `tls_binding.rs`,
+  `admission_pow.rs`, `bundle.rs`, `suite.rs`;
+- `jig-pipeline`: `handshake.rs`, `ingest.rs`;
+- `jig-mls`: `lib.rs`, `delivery.rs`, `member.rs`, `credential.rs`.
+
+The transport work is on `feat/pq-transport`.
 
 # Test Vectors
 
-To be added with each step, under `jep/vectors/0013/`:
-- `k` DIDs for each registered algorithm;
-- COSE objects signed by each algorithm, including mismatched-`alg` cases that MUST be
+Added with the implementation, under `jep/vectors/0013/`:
+- `k` DIDs for an SLH-DSA root and, for the kill rule, an ML-DSA-87 root;
+- delegations, revocations and root rotations, including a rotation whose key does not
+  match its commitment, a delegation naming a root sequence below one already seen, an
+  object signed by a revoked key with no earlier witnessed evidence, and a receipt for such
+  an object that an unwitnessed log orders before the revocation, all of which MUST be
   refused;
-- a key link from a `z` DID to a composite `k` DID;
-- the successors in section 3.3.
+- COSE objects signed by an operational key, including a mismatched `alg`, a root key used
+  as an operational key, and a revoked key, all of which MUST be refused;
+- `z` DIDs and ed25519-signed objects, which MUST be refused;
+- a delegation from a root that a later rotation marks compromised, witnessed before that
+  rotation: refused when the rotation's `keep` does not list it, accepted when it does;
+- an object signed under a delegation that a compromised mark revokes, witnessed before the
+  rotation, which MUST be refused;
+- a delegation from a superseded root that a witnessed checkpoint includes before the
+  rotation, which MUST be accepted, and the same delegation without that evidence, which
+  MUST be refused;
+- a 0.3 key link between two `k` DIDs, and one with a `z` DID or an Ed25519 signature, which
+  MUST be refused;
+- `jig-request-auth-v3` envelopes;
+- `jig-tls-binding-v2` proofs over a fixed exporter value, including one over another
+  connection's exporter value, which MUST be refused;
+- the NIST known-answer vectors the gate runs (section 6).
 
-Suite vectors for a new MLS entry go in `repos/jig-spec/vectors/suites/`.
+Suite vectors for `mls-pq` go in `repos/jig-spec/vectors/suites/`.
 
 # LLM Influence
 
-Drafted with an LLM coding assistant from a survey of the code on `main` (a740fa8) and the
-public status of the candidate suites. It was reviewed by the author.
+The first draft (2026-10-25) was written with an LLM coding assistant from a survey of the
+code on `main`. This revision was drafted with an LLM coding assistant from DJ's decisions
+of 2026-12-03, the code on `main` (e7958e6), openmls_traits 0.6, and the public sources
+cited. It was reviewed by the author.
 
 # Rejected Alternatives
 
-- **Building a post-quantum suite or primitive in jig.** jig's crypto stays glue (section 6,
-  criterion 5).
-- **Putting the full public key in the DID.** An ML-DSA DID would run to thousands of
-  characters, in every block, header, pin and name.
-- **An algorithm prefix on key strings (`ed25519:v1:...`), as `crypto.md` sketched.** A key
-  string is not what a verifier pins; the DID is. The algorithm belongs there.
-- **Letting `mls` mean "any MLS ciphersuite the group chose".** A pinned channel could then be
-  moved to a weaker ciphersuite, and the gate from #303 would have nothing fixed to check.
-- **A protocol-version bump for post-quantum.** It would be a flag day. Registry entries and
-  versioned successors let old and new coexist.
-- **Adopting X-Wing at 0x004D now.** It is non-IANA and experimental, and it is
-  expected to be superseded by the working group's suites. Channels pinned on it would then
-  need a migration of their own.
+- **No flag day**, the position of this JEP's first draft. Old and new would coexist, and
+  identities would move by key link. Under this posture every 0.2 signature can be forged,
+  so a period in which both are accepted is a period in which forgeries are accepted, and a
+  key link from an ed25519 key proves nothing. A flag day is the only way to stop trusting
+  ed25519 at a known moment.
+- **The ed25519 DID form valid forever**, also from the first draft. A form that verifies
+  with a broken algorithm is an identity anyone can sign as.
+- **A composite ed25519 + ML-DSA key.** A composite is as strong as its stronger half, so
+  the ed25519 half adds only size, code and a second algorithm to get wrong. It was a hedge
+  against an ML-DSA flaw; the SLH-DSA root is that hedge now, on an independent assumption.
+- **Migrating 0.2 identities by key link.** See section 2.4: the link's ed25519 signature
+  is forgeable.
+- **A hybrid KEM in MLS, such as X-Wing.** A hybrid protects against a flaw in ML-KEM by
+  adding X25519, which this posture treats as broken. It adds size and a second KEM without
+  an assurance jig counts.
+- **ML-DSA-65.** Smaller (3,309-byte signatures, 1,952-byte keys), but category 3. jig uses
+  category 5 throughout, so no primitive is the weak link and none needs revisiting first.
+- **A single ML-DSA-87 key per DID, with no separate root.** Smaller and simpler, and the
+  kill rule falls back to it. Without a hash-based root a lattice break takes identities
+  with it (section 2.3).
+- **The full public key in the DID.** It would make DIDs thousands of characters long, in
+  every block, header, pin and name.
+- **A static ML-DSA binding over a classical certificate.** It vouches for the
+  certificate's key, so whoever recovers that key passes it (section 5.3).
+- **Relying on WebPKI certificates for server identity.** Their signatures are classical, and
+  a jig server's identity is its DID, not a domain name.
+- **Request proofs in HTTP headers.** At 0.3 sizes they exceed common header limits
+  (section 3.3).
+- **Waiting for RFCs before adopting.** The FIPS standards fix the algorithms. The risk is
+  in implementations, and section 6 tests implementations directly.
+- **Building a primitive in jig.** jig's crypto stays glue.
 
 # Copyright
 

@@ -12,12 +12,12 @@ toml = { workspace = true }
 dirs = "7"
 # [tls]: the rustls config, and the self-signed certificate made on first start.
 rustls = { version = "0.23", default-features = false, features = [
-    "ring",
+    "aws_lc_rs",
     "logging",
     "std",
     "tls12",
 ] }
-rcgen = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [dev-dependencies]
 tempfile = "3"

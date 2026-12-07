@@ -52,7 +52,7 @@ async fn main() -> anyhow::Result<()> {
         args.url.clone()
     };
 
-    let client = reqwest::Client::new();
+    let client = jig_client::tls::http_client();
     let start = Instant::now();
     let guard = if args.profile {
         ProfilerGuardBuilder::default().frequency(1000).build().ok()

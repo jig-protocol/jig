@@ -179,7 +179,7 @@ async fn send_text_render_with_nickname(
         "bundle_b64": base64::engine::general_purpose::STANDARD.encode(&canonical),
         "sig_b64": base64::engine::general_purpose::STANDARD.encode(&sig),
     });
-    let client = reqwest::Client::new();
+    let client = jig_client::tls::http_client();
     let resp = client
         .post(format!("{}/api/v1/blocks", server.http_url()))
         .header("jig-capabilities", "tiers")
