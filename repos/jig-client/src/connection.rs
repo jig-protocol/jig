@@ -145,9 +145,6 @@ fn report_gap(gaps: &StdMutex<Vec<ChainGap>>, mut gap: ChainGap) {
     gaps.push(gap);
 }
 
-/// Another head held ahead of the chain at `head`'s `seq`, with other
-/// contents: both were held to the chain's signers, so the two are its
-/// sequencer's, and the proof. `None` for the same record again.
 /// Who a fork of a carried channel belongs to ([`ChannelFork`]).
 enum OwnerRoute {
     /// The owner's, at positions it sequenced: stop the channel.
@@ -159,6 +156,9 @@ enum OwnerRoute {
     Server,
 }
 
+/// Another head held ahead of the chain at `head`'s `seq`, with other
+/// contents: both were held to the chain's signers, so the two are its
+/// sequencer's, and the proof. `None` for the same record again.
 fn ahead_fork(
     held: &[crate::chain::IngestRecord],
     head: &crate::chain::IngestRecord,
@@ -1321,13 +1321,30 @@ impl Client {
                                     .get(&channel_id)
                                     .and_then(|held| ahead_fork(held, &record))
                                 {
+                                    let reason = format!(
+                                        "two heads of channel {channel_id} are record {} \
+                                         signed by its sequencer, with other contents",
+                                        record.seq
+                                    );
+                                    match owner_fork(&channel_id, Some(&proof)) {
+                                        OwnerRoute::Stop(proof) => {
+                                            heads_waiting.remove(&channel_id);
+                                            heads_ahead.remove(&channel_id);
+                                            stop_channel(ChannelFork {
+                                                channel_id,
+                                                code: "chain-seen-forked",
+                                                reason,
+                                                evidence: vec![text.to_string()],
+                                                proof,
+                                            });
+                                            continue;
+                                        }
+                                        OwnerRoute::Drop => continue,
+                                        OwnerRoute::Server => {}
+                                    }
                                     contradict_with(
                                         "chain-seen-forked",
-                                        format!(
-                                            "two heads of channel {channel_id} are record {} \
-                                             signed by its sequencer, with other contents",
-                                            record.seq
-                                        ),
+                                        reason,
                                         &text,
                                         Some(proof),
                                     );
@@ -3625,11 +3642,12 @@ mod tests {
 
     /// The owner's fork stops a carried channel only at positions the owner
     /// sequenced. Two heads the owner signed at one `seq` ahead of the
-    /// chain stop the channel while the owner orders it; once the channel
-    /// moved to the carrier (JEP-0005 rule 11a) before that `seq`, the same
-    /// two heads are the owner's records past the move: dropped, with no
-    /// stop, nothing kept against the owner and nothing against the carrier,
-    /// and the carrier's records still read.
+    /// chain, or before the session holds any block of the channel, stop
+    /// the channel while the owner orders it; once the channel moved to the
+    /// carrier (JEP-0005 rule 11a) before that `seq`, the same two heads are
+    /// the owner's records past the move: dropped, with no stop, nothing
+    /// kept against the owner and nothing against the carrier, and the
+    /// carrier's records still read.
     #[tokio::test]
     async fn an_owner_fork_past_a_move_away_from_the_owner_is_dropped() {
         use base64::Engine as _;
@@ -3675,20 +3693,35 @@ mod tests {
             .unwrap()
         };
 
-        for moved in [false, true] {
-            let mut frames = vec![
-                block_frame(&ours[0], &blocks[0].0),
-                block_frame(&ours[1], &blocks[1].0),
-            ];
+        for (chain_first, moved) in [(true, false), (true, true), (false, false), (false, true)] {
+            let case = format!("chain_first={chain_first} moved={moved}");
             let (second, third) = if moved {
                 (&carriers[0], &carriers[1])
             } else {
                 (&ours[2], &ours[3])
             };
-            frames.push(block_frame(second, &blocks[2].0));
-            frames.push(head(&ours[5]));
-            frames.push(head(&other[5]));
-            frames.push(block_frame(third, &blocks[3].0));
+            let heads = [head(&ours[5]), head(&other[5])];
+            let frames: Vec<String> = if chain_first {
+                // A chain, then the two heads ahead of it.
+                [
+                    block_frame(&ours[0], &blocks[0].0),
+                    block_frame(&ours[1], &blocks[1].0),
+                    block_frame(second, &blocks[2].0),
+                ]
+                .into_iter()
+                .chain(heads)
+                .chain([block_frame(third, &blocks[3].0)])
+                .collect()
+            } else {
+                // The two heads before any block of the channel.
+                heads
+                    .into_iter()
+                    .chain([
+                        block_frame(second, &blocks[2].0),
+                        block_frame(third, &blocks[3].0),
+                    ])
+                    .collect()
+            };
             let (url, close_code) =
                 start_scripted_server_granting(carrier.clone(), frames, true).await;
             let forks: Arc<StdMutex<Vec<ChannelFork>>> = Arc::default();
@@ -3722,19 +3755,28 @@ mod tests {
             {
                 got.push(d.ingest.unwrap().seq);
             }
-            assert!(client.contradiction().is_none(), "moved={moved}");
-            assert_eq!(*close_code.lock().unwrap(), None, "moved={moved}");
+            assert!(client.contradiction().is_none(), "{case}");
+            assert_eq!(*close_code.lock().unwrap(), None, "{case}");
             let forks = forks.lock().unwrap().clone();
             if moved {
-                assert_eq!(got, vec![0, 1, 2, 3], "the carrier's records still read");
-                assert!(forks.is_empty(), "nothing is kept against the owner");
-                assert!(!stream.channel_stopped());
-                assert!(!client.stopped_channels().contains(&carried_id));
+                let read = if chain_first {
+                    vec![0, 1, 2, 3]
+                } else {
+                    vec![2, 3]
+                };
+                assert_eq!(got, read, "{case}: the carrier's records still read");
+                assert!(
+                    forks.is_empty(),
+                    "{case}: nothing is kept against the owner"
+                );
+                assert!(!stream.channel_stopped(), "{case}");
+                assert!(!client.stopped_channels().contains(&carried_id), "{case}");
             } else {
-                assert_eq!(got, vec![0, 1, 2]);
-                assert_eq!(forks.len(), 1);
-                assert!(stream.channel_stopped());
-                assert!(client.stopped_channels().contains(&carried_id));
+                let read = if chain_first { vec![0, 1, 2] } else { vec![] };
+                assert_eq!(got, read, "{case}");
+                assert_eq!(forks.len(), 1, "{case}");
+                assert!(stream.channel_stopped(), "{case}");
+                assert!(client.stopped_channels().contains(&carried_id), "{case}");
             }
         }
     }
