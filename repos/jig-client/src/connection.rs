@@ -1229,6 +1229,23 @@ impl Client {
                                         );
                                     }
                                     Ok(_) => {}
+                                    // Signed, as it says, by a sequencer the
+                                    // channel moved away from, at a position
+                                    // past the move (JEP-0005 rule 11a): not
+                                    // the channel's record, so it and its
+                                    // block are dropped. One that does not
+                                    // verify stays the server's.
+                                    Err(crate::chain::ChainBreak::Superseded { .. })
+                                        if record.verify(&record.sequencer).is_ok() =>
+                                    {
+                                        tracing::info!(
+                                            channel = %record.channel_id,
+                                            seq = record.seq,
+                                            "dropping a record signed past a move of the \
+                                             channel's sequencer by the one it moved from"
+                                        );
+                                        continue;
+                                    }
                                     Err(chain_break) => {
                                         let proof = chain.proof(record, &chain_break).map(|p| {
                                             Box::new(crate::evidence::Proof::Chain(Box::new(p)))
@@ -3864,6 +3881,120 @@ mod tests {
                 assert!(client.stopped_channels().contains(&carried_id), "{case}");
             }
         }
+    }
+
+    /// Records of a carried channel the owner signed, delivered past a move
+    /// of the channel to the carrier (JEP-0005 rule 11a): two of them at one
+    /// `seq` are not the channel's, and are dropped with their blocks, with
+    /// no stop, nothing kept against the owner and nothing against the
+    /// carrier, whether the session held the chain first or not. One that
+    /// names the owner but does not verify stays the carrier's contradiction.
+    #[tokio::test]
+    async fn an_owner_record_delivered_past_a_move_is_dropped() {
+        let (carrier, owner) = (test_signing_key(), test_signing_key());
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let carried_id = crate::chain::label_cid("bafyCreate");
+        let blocks = bundles(6);
+        let cid = |i: usize| blocks[i].1.as_str();
+        let ours = records_in(&owner, &carried_id, &[cid(0), cid(1), cid(4)]);
+        let other = records_in(&owner, &carried_id, &[cid(0), cid(1), cid(5)]);
+        let carriers: Vec<_> = (2..4u64)
+            .scan(ours[1].hash(), |prev, seq| {
+                let r = jig_pipeline::ingest_record::RecordSigner {
+                    channel_id: carried_id.clone(),
+                    key: &carrier,
+                    ingest_wall_ms: seq,
+                    ingest_logical: 0,
+                }
+                .sign(seq, cid(seq as usize), *prev)
+                .unwrap();
+                *prev = r.hash();
+                Some(r)
+            })
+            .collect();
+        let options = || ConnectOptions {
+            carried: HashMap::from([(carried_id.clone(), vec![did(&owner)])]),
+            moves: HashMap::from([(
+                carried_id.clone(),
+                vec![crate::chain::HeadMove {
+                    seq: 2,
+                    sequencer: did(&carrier),
+                }],
+            )]),
+            ..ConnectOptions::default()
+        };
+
+        for chain_first in [true, false] {
+            let case = format!("chain_first={chain_first}");
+            let mut frames = Vec::new();
+            if chain_first {
+                frames.push(block_frame(&ours[0], &blocks[0].0));
+                frames.push(block_frame(&ours[1], &blocks[1].0));
+            }
+            frames.push(block_frame(&carriers[0], &blocks[2].0));
+            // The owner's two records 2, past the move to the carrier.
+            frames.push(block_frame(&ours[2], &blocks[4].0));
+            frames.push(block_frame(&other[2], &blocks[5].0));
+            frames.push(block_frame(&carriers[1], &blocks[3].0));
+            let (url, close_code, _) =
+                start_scripted_server_after(carrier.clone(), frames, false, 1).await;
+            let forks: Arc<StdMutex<Vec<ChannelFork>>> = Arc::default();
+            let forks_by_hook = forks.clone();
+            let options = ConnectOptions {
+                on_channel_fork: Some(Arc::new(move |f: &ChannelFork| {
+                    forks_by_hook.lock().unwrap().push(f.clone());
+                })),
+                ..options()
+            };
+            let client = Client::connect_with_options(&url, test_identity(), options)
+                .await
+                .unwrap();
+            let mut stream = client.subscribe_channel(&carried_id).await.unwrap();
+            let mut got = Vec::new();
+            while let Ok(Some(d)) =
+                tokio::time::timeout(Duration::from_secs(2), stream.next()).await
+            {
+                let r = d.ingest.unwrap();
+                got.push((r.seq, r.sequencer));
+            }
+            let read: Vec<_> = if chain_first {
+                vec![0, 1, 2, 3]
+            } else {
+                vec![2, 3]
+            };
+            assert_eq!(
+                got.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+                read,
+                "{case}"
+            );
+            assert!(
+                got.iter()
+                    .filter(|(seq, _)| *seq >= 2)
+                    .all(|(_, signer)| *signer == did(&carrier)),
+                "{case}: only the carrier's records past the move"
+            );
+            assert!(client.contradiction().is_none(), "{case}");
+            assert_eq!(*close_code.lock().unwrap(), None, "{case}");
+            assert!(forks.lock().unwrap().is_empty(), "{case}");
+            assert!(!stream.channel_stopped(), "{case}");
+            assert!(!client.stopped_channels().contains(&carried_id), "{case}");
+        }
+
+        // A record naming the owner past the move that does not verify.
+        let mut forged = ours[2].clone();
+        forged.ingest_wall_ms += 1;
+        let frames = vec![
+            block_frame(&carriers[0], &blocks[2].0),
+            block_frame(&forged, &blocks[4].0),
+        ];
+        let (url, _, _) = start_scripted_server_after(carrier.clone(), frames, false, 1).await;
+        let client = Client::connect_with_options(&url, test_identity(), options())
+            .await
+            .unwrap();
+        let _stream = client.subscribe_channel(&carried_id).await.unwrap();
+        assert_eq!(await_contradiction(&client).await.code, "chain-superseded");
     }
 
     /// A channel stopped on this device before the connection: its blocks

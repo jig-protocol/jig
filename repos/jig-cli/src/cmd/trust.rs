@@ -715,21 +715,38 @@ async fn check_chain_in(
                       block: Option<&str>,
                       bundle: Option<&(String, Option<String>)>| {
             let before = chain.clone();
-            match bundle {
+            match match bundle {
                 Some((bundle, sig)) => chain.accept_block(record, block, bundle, sig.as_deref()),
                 None => chain.accept(record, block),
+            } {
+                Ok(step) => Ok(Some(step)),
+                // Signed, as it says, by a sequencer the channel moved away
+                // from, at a position past the move (JEP-0005 rule 11a): not
+                // the channel's record, so it is skipped. One that does not
+                // verify stays the server's.
+                Err(jig_client::chain::ChainBreak::Superseded { .. })
+                    if record.verify(&record.sequencer).is_ok() =>
+                {
+                    *chain = before;
+                    Ok(None)
+                }
+                Err(e) => {
+                    let carried = channel.sequencer.is_some();
+                    Err(chain_contradiction(
+                        pins_path, server, slug, carried, &before, record, &e,
+                    ))
+                }
             }
-            .map_err(|e| {
-                let carried = channel.sequencer.is_some();
-                chain_contradiction(pins_path, server, slug, carried, &before, record, &e)
-            })
         };
-        let step = accept(
+        let Some(step) = accept(
             &mut chain,
             record,
             Some(&record.block_cid),
             bundles.get(&record.block_cid),
-        )?;
+        )?
+        else {
+            continue;
+        };
         if let Step::Gap { from, to } = step {
             // A carried channel is named by its id on this server.
             let reference = match channel.sequencer {
@@ -2023,6 +2040,42 @@ mod tests {
             pins.moved_to(SERVER, &label_cid("bafyCreate")),
             Some(did(&new).as_str())
         );
+
+        // Past the move, two records the old sequencer signs at one `seq` are
+        // not the channel's: skipped, nothing refused, and the new
+        // sequencer's record there still verifies.
+        let old_a = sign(&key, 4, "bafyOldA", r3.hash());
+        let old_b = sign(&key, 4, "bafyOldB", r3.hash());
+        let r4 = sign(&new, 4, "bafyC", r3.hash());
+        let got = check_chain_in(
+            &path,
+            &who,
+            None,
+            SERVER,
+            "#ops",
+            &[old_a, old_b, r4.clone()],
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, ChainCheck::Verified);
+        assert_eq!(head_seq(&path), Some(4));
+        assert!(Pins::load(&path).unwrap().refusal(SERVER).is_none());
+        // One naming the old sequencer that does not verify is the server's.
+        let mut forged = sign(&key, 5, "bafyD", r4.hash());
+        forged.ingest_wall_ms += 1;
+        let e = check_chain_in(
+            &path,
+            &who,
+            None,
+            SERVER,
+            "#ops",
+            &[forged],
+            &Default::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("moved"), "{e:#}");
 
         let bare = tempfile::tempdir().unwrap();
         let path = pinned(bare.path(), &key, Some(&r1));
