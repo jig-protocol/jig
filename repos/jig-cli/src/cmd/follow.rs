@@ -45,6 +45,12 @@ pub trait BlockSource {
     fn server_needs_upgrade(&self) -> Option<String> {
         None
     }
+
+    /// Whether it ended because this device stopped the channel: its owner
+    /// signed a fork of its history.
+    fn channel_stopped(&self) -> bool {
+        false
+    }
 }
 
 impl BlockSource for jig_client::BlockStream {
@@ -58,6 +64,10 @@ impl BlockSource for jig_client::BlockStream {
 
     fn server_needs_upgrade(&self) -> Option<String> {
         jig_client::BlockStream::server_needs_upgrade(self)
+    }
+
+    fn channel_stopped(&self) -> bool {
+        jig_client::BlockStream::channel_stopped(self)
     }
 }
 
@@ -94,6 +104,12 @@ impl Feed for Live {
     type Source = jig_client::BlockStream;
 
     async fn subscribe(&self) -> Result<Self::Source> {
+        // A channel whose owner signed a fork is not read, from any server.
+        let pins = jig_client::pins::Pins::load(&jig_client::pins::Pins::default_path())?;
+        crate::cmd::trust::refuse_if_stopped(&pins, &self.slug)?;
+        if let Some((_, pin)) = pins.channel_by_ref(&self.server_url, &self.slug) {
+            crate::cmd::trust::refuse_if_stopped(&pins, &pin.create_cid)?;
+        }
         self.client
             .subscribe_channel(&self.slug)
             .await
@@ -222,6 +238,14 @@ impl<F: Feed> Follower<F> {
                         message,
                     }
                     .into());
+                }
+                if self.source.channel_stopped() {
+                    anyhow::bail!(
+                        "stopped following {}: its owner signed a fork of its history. The \
+                         evidence is in `jig trust evidence list`; the channel is refused \
+                         from every server until `jig trust accept-channel`",
+                        self.channel
+                    );
                 }
                 if !self.source.lagged() {
                     return Err(connection_lost(&self.channel));

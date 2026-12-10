@@ -215,6 +215,8 @@ pub async fn connect_pinned(server: &str, identity: Identity) -> Result<Client> 
             .map(|p| p.links.clone())
             .unwrap_or_default(),
         carried: pins.carried_signers(server),
+        stopped: pins.stopped_channels(),
+        on_channel_fork: Some(crate::cmd::trust::channel_fork_hook(server)),
         owners: pins.owners(server),
         moves: pins.moves(server),
     };
@@ -2024,6 +2026,9 @@ impl Secure {
     /// ([`history_reaches`]) or to the start of the channel.
     pub async fn sync(&self, slug: &str) -> Result<Synced> {
         let key = self.pin(slug).await?;
+        // A channel stopped on this device is not read, and nothing of it is
+        // applied to the group, from any server.
+        crate::cmd::trust::refuse_if_stopped(&Pins::load(&Pins::default_path())?, &key)?;
         let Some(head) = self.session.head(&self.server, &key)? else {
             let delivered = self.newest_to_epoch(slug).await?;
             return self.process(slug, &delivered);

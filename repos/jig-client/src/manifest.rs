@@ -612,6 +612,7 @@ mod tests {
                     record: published.3.clone(),
                 }),
                 key_links: Vec::new(),
+                channel_id: None,
             };
         let (_, said) = signed_welcome(&server, None);
         let mut other = said.clone();
