@@ -261,7 +261,7 @@ pub fn evidence_hook(server: &str) -> jig_client::connection::ContradictionHook 
 pub fn channel_fork_hook(server: &str) -> jig_client::connection::ChannelForkHook {
     let server = server.to_string();
     Arc::new(move |fork: &jig_client::connection::ChannelFork| {
-        if let Err(e) = keep_channel_fork_in(
+        match keep_channel_fork_in(
             &Pins::default_path(),
             &server,
             &fork.channel_id,
@@ -270,10 +270,20 @@ pub fn channel_fork_hook(server: &str) -> jig_client::connection::ChannelForkHoo
             fork.evidence.clone(),
             *fork.proof.clone(),
         ) {
-            eprintln!(
+            Ok(kept) if kept.sticky => {}
+            // This session stopped the channel, but the bundle does not prove
+            // the fork against the owner this device pinned: not kept as a
+            // stop, so another process may read the channel again.
+            Ok(kept) => eprintln!(
+                "warning: the fork of channel {} was kept as `jig trust evidence show {}`, but \
+                 it does not hold against the owner pinned now; the channel is not stopped \
+                 beyond this session",
+                fork.channel_id, kept.id
+            ),
+            Err(e) => eprintln!(
                 "warning: could not keep the evidence of the fork of channel {}: {e:#}",
                 fork.channel_id
-            );
+            ),
         }
     })
 }
@@ -477,6 +487,36 @@ fn evidence_dir(pins_path: &std::path::Path) -> std::path::PathBuf {
     pins_path.with_file_name("evidence")
 }
 
+/// A fork of the carried channel `channel_id` that its owner signed, kept as
+/// a bundle against the owner ([`keep_channel_fork_in`]): the error to stop
+/// on, which never refuses `server`. `None` when the bundle does not prove
+/// it, for the caller to treat as any other contradiction.
+#[allow(clippy::too_many_arguments)]
+fn owner_fork_error(
+    pins_path: &std::path::Path,
+    server: &str,
+    slug: &str,
+    channel_id: &str,
+    code: &str,
+    reason: &str,
+    items: Vec<String>,
+    proof: jig_client::evidence::Proof,
+) -> Option<anyhow::Error> {
+    match keep_channel_fork_in(pins_path, server, channel_id, code, reason, items, proof) {
+        Ok(kept) if kept.sticky => Some(anyhow::anyhow!(
+            "the owner of {slug} signed a fork of its history: {reason}. Kept as `jig trust \
+             evidence show {}`; the channel is refused from every server until `jig trust \
+             accept-channel {channel_id}`. {server} only carried it.",
+            kept.id
+        )),
+        Ok(_) => None,
+        Err(e) => Some(anyhow::anyhow!(
+            "the owner of {slug} signed a fork of its history: {reason}. Refusing to go on. The \
+             evidence could not be kept: {e:#}."
+        )),
+    }
+}
+
 /// A contradiction found over REST, kept like one on a connection, as the
 /// error to stop on.
 fn chain_contradiction(
@@ -500,34 +540,18 @@ fn chain_contradiction(
         // sequencer to another key, a record is not the owner's to answer
         // for.
         && chain.owner_signed(&proof) == Some(true)
-    {
-        let kept = keep_channel_fork_in(
+        && let Some(e) = owner_fork_error(
             pins_path,
             server,
+            slug,
             &record.channel_id,
             broke.code(),
             &reason,
             vec![serde_json::to_string(record).unwrap_or_default()],
             proof,
-        );
-        match kept {
-            Ok(kept) if kept.sticky => {
-                return anyhow::anyhow!(
-                    "the owner of {slug} signed a fork of its history: {broke}. Kept as `jig \
-                     trust evidence show {}`; the channel is refused from every server until \
-                     `jig trust accept-channel {}`. {server} only carried it.",
-                    kept.id,
-                    record.channel_id
-                );
-            }
-            Ok(_) => {}
-            Err(e) => {
-                return anyhow::anyhow!(
-                    "the owner of {slug} signed a fork of its history: {broke}. Refusing to go \
-                     on. The evidence could not be kept: {e:#}."
-                );
-            }
-        }
+        )
+    {
+        return e;
     }
     let c = jig_client::connection::Contradiction {
         code: broke.code(),
@@ -776,6 +800,15 @@ pub async fn check_history(
     slug: &str,
     blocks: &[jig_client::DeliveredBlock],
 ) -> Result<()> {
+    // A stopped channel is refused even when the server serves no record of
+    // it: named by its id, or pinned on `server` under `slug`.
+    {
+        let pins = Pins::load(&Pins::default_path())?;
+        refuse_if_stopped(&pins, slug)?;
+        if let Some(pin) = pins.channel(server, slug) {
+            refuse_if_stopped(&pins, &pin.create_cid)?;
+        }
+    }
     let records: Vec<_> = blocks.iter().filter_map(|b| b.ingest.clone()).collect();
     if records.is_empty() {
         return Ok(());
@@ -852,8 +885,13 @@ async fn check_seen_in(
         // The chain as pinned now, with the channel's sequencers.
         let pinned_chain = |pins: &Pins| -> Option<(ChannelChain, String)> {
             let (pinned_as, channel) = pins.channel_by_ref(server, slug)?;
+            // A carried channel is held to its owner, along the owner's key
+            // links (`Pins::carried_signers`), as `check_chain_in` holds it.
             let sequencers = match &channel.sequencer {
-                Some(owner) => vec![owner.clone()],
+                Some(owner) => pins
+                    .carried_signers(server)
+                    .remove(&channel.create_cid)
+                    .unwrap_or_else(|| vec![owner.clone()]),
                 None => pins
                     .server(server)
                     .filter(|p| !p.server_did.is_empty())?
@@ -972,6 +1010,29 @@ async fn check_seen_in(
             }),
         };
         if let Some((code, proof)) = proof {
+            // A carried channel's fork, signed by its owner where it
+            // sequenced, is the owner's: it stops the channel, not `server`.
+            let carried = Pins::load(pins_path)?
+                .channel(server, slug)
+                .is_some_and(|c| c.sequencer.is_some());
+            if carried
+                && chain.owner_signed(&proof) == Some(true)
+                && let Some(e) = owner_fork_error(
+                    pins_path,
+                    server,
+                    slug,
+                    &seen.channel_id,
+                    code,
+                    &format!("the history of {slug}: {code} at record {}", seen.seq),
+                    vec![
+                        block.bundle_b64.clone(),
+                        serde_json::to_string(&seen).unwrap_or_default(),
+                    ],
+                    proof.clone(),
+                )
+            {
+                return Err(e);
+            }
             return Err(seen_contradiction(
                 pins_path, server, slug, block, &seen, code, proof,
             ));
@@ -2173,6 +2234,80 @@ mod tests {
         let mut pins = Pins::load(&path).unwrap();
         assert_eq!(pins.accept_channel(&id).unwrap(), Some(stop));
         refuse_if_stopped(&pins, &id).unwrap();
+    }
+
+    /// A block of a carried channel placed before the `seen` it carries, both
+    /// records signed by the channel's owner: the owner's reorder, found by
+    /// the `seen` check over REST. The channel stops; the carrier is not
+    /// refused.
+    #[tokio::test]
+    async fn an_owner_reorder_in_a_carried_channel_stops_it_not_the_carrier() {
+        use jig_client::evidence::{EvidenceStore, verify};
+        let dir = tempfile::tempdir().unwrap();
+        let who = jig_client::Identity::generate_for_tests(dir.path());
+        let author = jig_client::Identity::generate_for_tests(dir.path());
+        let (server, owner) = (
+            jig_core::crypto::ed25519::generate_signing_key(),
+            jig_core::crypto::ed25519::generate_signing_key(),
+        );
+        let path = pinned(dir.path(), &server, None);
+        let owner_did = jig_core::Did::from_ed25519_pubkey(owner.verifying_key().as_bytes())
+            .to_did_jig_string();
+        let id = label_cid("bafyCreate");
+        Pins::load(&path)
+            .unwrap()
+            .anchor_channel(SERVER, "#ops", &id, Some(&owner_did))
+            .unwrap();
+        let r0 = sign(&owner, 0, "bafyCreate", GENESIS_PREV);
+        let r1 = sign(&owner, 1, "bafyA", r0.hash());
+        let r2 = sign(&owner, 2, "bafyB", r1.hash());
+        check_chain_in(
+            &path,
+            &who,
+            None,
+            SERVER,
+            &id,
+            &[r0.clone(), r1.clone(), r2.clone()],
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+
+        // A block that carries record 2 as seen, placed by the owner at 1.
+        let reordered = delivered_with_seen(&author, &r2, |cid: &str| {
+            RecordSigner {
+                channel_id: id.clone(),
+                key: &owner,
+                ingest_wall_ms: 1_001,
+                ingest_logical: 0,
+            }
+            .sign(1, cid, r0.hash())
+            .unwrap()
+        });
+        let e = check_seen_in(
+            &path,
+            &who,
+            Some("did:jig:zaudience"),
+            SERVER,
+            &id,
+            &[reordered],
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("owner of"), "{e:#}");
+
+        let pins = Pins::load(&path).unwrap();
+        assert!(pins.refusal(SERVER).is_none(), "the carrier is not refused");
+        let stop = pins
+            .channel_stop(&id)
+            .expect("the channel is stopped")
+            .clone();
+        assert_eq!(stop.owner_did, owner_did);
+        let bundle = EvidenceStore::new(&evidence_dir(&path))
+            .get(&stop.bundle)
+            .unwrap();
+        assert_eq!(bundle.channel_id.as_deref(), Some(id.as_str()));
+        assert!(verify(&bundle).unwrap().proven.is_some());
     }
 
     /// A carried channel whose owner rotated its key: records signed by the

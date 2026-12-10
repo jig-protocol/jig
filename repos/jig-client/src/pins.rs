@@ -1086,7 +1086,7 @@ impl Pins {
         })
     }
 
-    /// Lift the stop on `channel_id` (`jig trust accept --channel`),
+    /// Lift the stop on `channel_id` (`jig trust accept-channel <channel>`),
     /// returning it.
     pub fn accept_channel(&mut self, channel_id: &str) -> Result<Option<ChannelStop>, PinError> {
         self.update(|file| {

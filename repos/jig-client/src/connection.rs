@@ -890,6 +890,25 @@ impl Client {
                     OwnerRoute::Drop
                 }
             };
+            // A record `channel_id`'s carried owner signed at a position past
+            // a move of the channel's sequencer to another key.
+            let owner_past_move = |channel_id: &str, record: &crate::chain::IngestRecord| {
+                let Some(signers) = carried.get(channel_id) else {
+                    return false;
+                };
+                if !signers
+                    .iter()
+                    .any(|s| jig_pipeline::handshake::same_did(s, &record.sequencer))
+                {
+                    return false;
+                }
+                let held_moves = lock_chains(&chains_for_reader)
+                    .get(channel_id)
+                    .map(|c| c.moves().to_vec())
+                    .or_else(|| moves.get(channel_id).cloned())
+                    .unwrap_or_default();
+                !crate::chain::owner_sequenced(&held_moves, signers, record.seq)
+            };
             // Stop the channel in this session and tell the hook: its chain,
             // its subscription and anything held for it go, and its blocks
             // and heads are dropped from here on. Once per channel.
@@ -1116,6 +1135,23 @@ impl Client {
                                         .map(|h| (h, false));
                                     let mut still = Vec::new();
                                     for (head, report) in fresh.chain(known) {
+                                        // Held before a move this block made
+                                        // known: past it, the owner's head is
+                                        // not the channel's.
+                                        if carried.get(&record.channel_id).is_some_and(|signers| {
+                                            signers.iter().any(|s| {
+                                                jig_pipeline::handshake::same_did(
+                                                    s,
+                                                    &head.sequencer,
+                                                )
+                                            }) && !crate::chain::owner_sequenced(
+                                                chain.moves(),
+                                                signers,
+                                                head.seq,
+                                            )
+                                        }) {
+                                            continue;
+                                        }
                                         match head_shows(chain, &record.channel_id, &head) {
                                             HeadShows::Forked(proof) => {
                                                 waiting_fork = Some((head.seq, proof));
@@ -1296,6 +1332,12 @@ impl Client {
                                 continue;
                             };
                             if lock_stopped(&stopped_for_reader).contains(&channel_id) {
+                                continue;
+                            }
+                            // A head the owner of a carried channel signed past
+                            // a move of its sequencer to another key is not the
+                            // channel's: neither held nor a gap to fill.
+                            if owner_past_move(&channel_id, &record) {
                                 continue;
                             }
                             let chains = lock_chains(&chains_for_reader);
@@ -1602,9 +1644,6 @@ impl Client {
     /// dead — better a loud error than a stream that can never yield or end.
     pub async fn subscribe_channel(&self, slug: &str) -> Result<BlockStream, ClientError> {
         self.require_welcome()?;
-        if lock_stopped(&self.stopped_channels).contains(slug) {
-            return Err(ClientError::ChannelStopped(slug.to_string()));
-        }
         let scope = Scope::Channel {
             slug: slug.to_string(),
         };
@@ -1624,6 +1663,12 @@ impl Client {
             let mut subs = lock_subscriptions(&self.pending_subscriptions);
             if self.closed.load(Ordering::SeqCst) {
                 return Err(ClientError::ConnectionClosed);
+            }
+            // Checked under the subscriptions lock: the reader marks a channel
+            // stopped before it takes this lock to end its subscription, so a
+            // stop either is seen here or ends the sender registered below.
+            if lock_stopped(&self.stopped_channels).contains(slug) {
+                return Err(ClientError::ChannelStopped(slug.to_string()));
             }
             subs.insert(
                 slug.to_string(),
@@ -2067,11 +2112,27 @@ mod tests {
         after_welcome: Vec<String>,
         heads: bool,
     ) -> (String, Arc<StdMutex<Option<u16>>>) {
+        let (url, close_code, _) = start_scripted_server_after(key, after_welcome, heads, 0).await;
+        (url, close_code)
+    }
+
+    /// [`start_scripted_server_granting`] that sends `after_welcome` only
+    /// once it has read `subscribes` `Subscribe` frames, so the test's
+    /// streams are registered first. The `Notify` fires once it has read the
+    /// client's close.
+    async fn start_scripted_server_after(
+        key: ed25519_dalek::SigningKey,
+        after_welcome: Vec<String>,
+        heads: bool,
+        subscribes: usize,
+    ) -> (String, Arc<StdMutex<Option<u16>>>, Arc<tokio::sync::Notify>) {
         use tokio::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let close_code = Arc::new(StdMutex::new(None));
         let close_for_server = close_code.clone();
+        let closed = Arc::new(tokio::sync::Notify::new());
+        let closed_for_server = closed.clone();
         tokio::spawn(async move {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
@@ -2092,17 +2153,30 @@ mod tests {
                     break;
                 }
             }
+            let mut seen = 0;
+            while seen < subscribes {
+                let Some(Ok(msg)) = ws.next().await else {
+                    return;
+                };
+                if let Message::Text(text) = msg
+                    && let Ok(env) = Envelope::parse(&text)
+                    && matches!(env.frame, Frame::Subscribe { .. })
+                {
+                    seen += 1;
+                }
+            }
             for text in after_welcome {
                 let _ = ws.send(Message::Text(text.into())).await;
             }
             while let Some(Ok(msg)) = ws.next().await {
                 if let Message::Close(frame) = msg {
                     *close_for_server.lock().unwrap() = frame.map(|f| u16::from(f.code));
+                    closed_for_server.notify_one();
                     break;
                 }
             }
         });
-        (url, close_code)
+        (url, close_code, closed)
     }
 
     /// Wait until the client records a contradiction, or fail.
@@ -3506,7 +3580,7 @@ mod tests {
             block_frame(&records[2], &blocks[5].0),
             block_frame(&own[1], &blocks[4].0),
         ];
-        let (url, close_code) = start_scripted_server_with_key(follower, frames).await;
+        let (url, close_code, _) = start_scripted_server_after(follower, frames, false, 2).await;
         let forks: Arc<StdMutex<Vec<ChannelFork>>> = Arc::default();
         let forks_by_hook = forks.clone();
         let options = ConnectOptions {
@@ -3611,7 +3685,8 @@ mod tests {
             block_frame(&records[1], &blocks[1].0),
             block_frame(&fork[1], &blocks[2].0),
         ];
-        let (url, close_code) = start_scripted_server_with_key(carrier.clone(), frames).await;
+        let (url, close_code, closed) =
+            start_scripted_server_after(carrier.clone(), frames, false, 1).await;
         let forks: Arc<StdMutex<Vec<ChannelFork>>> = Arc::default();
         let forks_by_hook = forks.clone();
         let options = ConnectOptions {
@@ -3629,8 +3704,13 @@ mod tests {
         // The carrier's records for the owner's channel: the session's
         // contradiction, which is the carrier's.
         assert_eq!(await_contradiction(&client).await.code, "chain-unsigned");
-        assert!(
-            close_code.lock().unwrap().is_some(),
+        // The connection is cut: wait for the peer to have read the close.
+        tokio::time::timeout(Duration::from_secs(5), closed.notified())
+            .await
+            .expect("the peer reads the client's close");
+        assert_eq!(
+            *close_code.lock().unwrap(),
+            Some(jig_pipeline::handshake::close::CONTRADICTION),
             "the connection is cut"
         );
         assert!(
@@ -3722,8 +3802,8 @@ mod tests {
                     ])
                     .collect()
             };
-            let (url, close_code) =
-                start_scripted_server_granting(carrier.clone(), frames, true).await;
+            let (url, close_code, _) =
+                start_scripted_server_after(carrier.clone(), frames, true, 1).await;
             let forks: Arc<StdMutex<Vec<ChannelFork>>> = Arc::default();
             let forks_by_hook = forks.clone();
             let moves = if moved {
@@ -3769,6 +3849,11 @@ mod tests {
                     forks.is_empty(),
                     "{case}: nothing is kept against the owner"
                 );
+                let gaps = client.take_chain_gaps();
+                assert!(
+                    !gaps.iter().any(|g| g.from <= 5 && 5 < g.to),
+                    "{case}: the owner's heads past the move leave no gap to fill: {gaps:?}"
+                );
                 assert!(!stream.channel_stopped(), "{case}");
                 assert!(!client.stopped_channels().contains(&carried_id), "{case}");
             } else {
@@ -3795,7 +3880,7 @@ mod tests {
             block_frame(&stopped[0], &blocks[0].0),
             block_frame(&own[0], &blocks[1].0),
         ];
-        let (url, _) = start_scripted_server_with_key(key, frames).await;
+        let (url, _, _) = start_scripted_server_after(key, frames, false, 1).await;
         let options = ConnectOptions {
             stopped: HashSet::from([stopped_id.clone()]),
             ..ConnectOptions::default()
