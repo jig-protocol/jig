@@ -1015,23 +1015,29 @@ async fn check_seen_in(
             let carried = Pins::load(pins_path)?
                 .channel(server, slug)
                 .is_some_and(|c| c.sequencer.is_some());
-            if carried
-                && chain.owner_signed(&proof) == Some(true)
-                && let Some(e) = owner_fork_error(
-                    pins_path,
-                    server,
-                    slug,
-                    &seen.channel_id,
-                    code,
-                    &format!("the history of {slug}: {code} at record {}", seen.seq),
-                    vec![
-                        block.bundle_b64.clone(),
-                        serde_json::to_string(&seen).unwrap_or_default(),
-                    ],
-                    proof.clone(),
-                )
-            {
-                return Err(e);
+            match carried.then(|| chain.owner_signed(&proof)).flatten() {
+                Some(true) => {
+                    if let Some(e) = owner_fork_error(
+                        pins_path,
+                        server,
+                        slug,
+                        &seen.channel_id,
+                        code,
+                        &format!("the history of {slug}: {code} at record {}", seen.seq),
+                        vec![
+                            block.bundle_b64.clone(),
+                            serde_json::to_string(&seen).unwrap_or_default(),
+                        ],
+                        proof.clone(),
+                    ) {
+                        return Err(e);
+                    }
+                }
+                // The owner's records past a move of the channel's sequencer
+                // to another key: not the channel's, so this `seen` proves
+                // nothing against anyone.
+                Some(false) => continue,
+                None => {}
             }
             return Err(seen_contradiction(
                 pins_path, server, slug, block, &seen, code, proof,
@@ -2308,6 +2314,72 @@ mod tests {
             .unwrap();
         assert_eq!(bundle.channel_id.as_deref(), Some(id.as_str()));
         assert!(verify(&bundle).unwrap().proven.is_some());
+    }
+
+    /// After the owner's channel moved to the carrier, a block carrying a
+    /// `seen` the owner signed past the move proves nothing against anyone:
+    /// the `seen` check passes over it, refuses no server and stops nothing,
+    /// even under the owner's older key.
+    #[tokio::test]
+    async fn an_owner_seen_past_a_move_is_passed_over() {
+        use base64::Engine as _;
+        use jig_core::key_link::{Audience, SignedKeyLink};
+        let dir = tempfile::tempdir().unwrap();
+        let who = jig_client::Identity::generate_for_tests(dir.path());
+        let author = jig_client::Identity::generate_for_tests(dir.path());
+        let [carrier, before, owner] =
+            std::array::from_fn(|_| jig_core::crypto::ed25519::generate_signing_key());
+        let did = |k: &ed25519_dalek::SigningKey| {
+            jig_core::Did::from_ed25519_pubkey(k.verifying_key().as_bytes()).to_did_jig_string()
+        };
+        let path = pinned(dir.path(), &carrier, None);
+        let id = label_cid("bafyCreate");
+        let link = base64::engine::general_purpose::STANDARD.encode(
+            SignedKeyLink::sign(&before, &owner, Audience::Public, 1)
+                .unwrap()
+                .envelope(),
+        );
+        let mut pins = Pins::load(&path).unwrap();
+        let carried = jig_client::pins::CarriedOwner {
+            did: did(&owner),
+            links: vec![link],
+        };
+        pins.anchor_carried(SERVER, "#ops", &id, Some(&carried))
+            .unwrap();
+        // The channel moved to the carrier at 2; the carrier's record 3 is
+        // the head.
+        let mut head = jig_client::chain::ChainHead::of(&sign(&carrier, 3, "bafyC", GENESIS_PREV));
+        head.moves = vec![jig_client::chain::HeadMove {
+            seq: 2,
+            sequencer: did(&carrier),
+        }];
+        assert!(pins.advance_chain(SERVER, &id, &head).unwrap());
+
+        // A block the owner's older key placed at 1, carrying its record 5.
+        let seen = sign(&before, 5, "bafyLate", GENESIS_PREV);
+        let block = delivered_with_seen(&author, &seen, |cid: &str| {
+            RecordSigner {
+                channel_id: id.clone(),
+                key: &before,
+                ingest_wall_ms: 1_001,
+                ingest_logical: 0,
+            }
+            .sign(1, cid, GENESIS_PREV)
+            .unwrap()
+        });
+        check_seen_in(
+            &path,
+            &who,
+            Some("did:jig:zaudience"),
+            SERVER,
+            &id,
+            &[block],
+        )
+        .await
+        .unwrap();
+        let pins = Pins::load(&path).unwrap();
+        assert!(pins.refusal(SERVER).is_none(), "the carrier is not refused");
+        assert!(pins.channel_stop(&id).is_none(), "nothing is stopped");
     }
 
     /// A carried channel whose owner rotated its key: records signed by the
