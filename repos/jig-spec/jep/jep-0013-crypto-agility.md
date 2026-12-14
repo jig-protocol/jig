@@ -261,6 +261,20 @@ the new delegation, or both) to:
 A `key-update` names only the DID it updates. It ties no two DIDs together and says nothing
 about devices. Each party learns only that a DID it already deals with changed its key.
 
+**Relay along existing edges.** The holder's list of parties can be lost with the device
+that kept it. So a party that accepts a `key-update` passes it on to the parties it
+already shares that DID with, and to no one else:
+
+- a server forwards it to every peer that sequences a channel the DID is a member of
+  (JEP-0005), and into each such channel it sequences, as a block;
+- a custodian forwards it to the servers it released the DID's key packages to;
+- a nameserver forwards it to the nameservers of its ruleset group that hold a binding or
+  standing for that DID (JEP-0009).
+
+Each forward travels an edge that already exists because of the DID's own activity, so
+relaying reaches the parties the DID acts with without anyone holding a list of them. A
+party that already holds a `key-update` does not forward it again.
+
 Verifiers then apply these rules:
 
 1. **Sequence numbers only go up.** A verifier keeps, for each DID it has accepted anything
@@ -425,6 +439,47 @@ MLS leaves (section 4.3).
 4. posts a `key-update`, and pushes the new operational key to the remaining siblings.
 
 The device that recovered is the root device from then on.
+
+**Finding the parties after a loss.** The list of channels, servers and nameservers a DID
+acts with lives on its devices, and the kit is written once. A client recovering without a
+surviving sibling posts its `key-update` to:
+
+1. the parties named in the kit. When it writes a kit, the client records in it the DID's
+   aliases with their nameservers, and the servers the DID authenticates to. The list is
+   a snapshot. It is sealed with the rest of the kit, which already gives away the whole
+   identity to whoever opens it;
+2. any server the holder names, and the nameserver of any alias the holder remembers;
+3. the parties those reach by relay (section 2.3), which covers every channel sequenced by
+   a server it reaches and every server that shares one of those channels.
+
+A sibling device that survives holds the live list and posts there as well. A party none
+of these reach holds a stale view: the residual risk of section 2.3, item 5.
+
+**Cutting a stolen device out of encrypted channels.** A device that survives removes,
+from every group it is in, each leaf of its own DID that it did not make (section 4.3). It
+does so at once, before any other member hears of the loss. Every member may also remove
+leaves certified under a revoked delegation. From the epoch after the removal commit, MLS
+post-compromise security shuts the stolen device out of new messages. What it already
+decrypted stays read.
+
+**Retiring a DID.** A holder may end a DID instead of rotating it: after a theft they cannot
+contain, or to ablate it cleanly. A **retirement** is a COSE_Sign1 with domain
+`jig-root-retire-v1`, signed by the *next* root key from the kit and carrying that key,
+which MUST hash to the current `next`. It names the DID and nothing else, and it is final:
+nothing a DID signs is accepted after its retirement, whatever its delegation or root. It
+travels as a `key-update`, with the same relay. On receiving one:
+
+- a server refuses every new object and request by the DID, removes its key packages from
+  custody, and removes its leaves and memberships as for a member who left (JEP-0017);
+- a nameserver deletes the DID's alias bindings and serves the retirement in their place
+  until the aliases' `valid_until`, so that resolvers holding a pin learn why the name
+  stopped resolving;
+- objects the DID signed before the retirement stay valid under the evidence rule of
+  section 2.2, unless the holder retires with `compromised` set, in which case they are
+  refused as for a compromised root.
+
+Only the kit can retire a DID. The current root cannot: whoever stole the root device
+could otherwise destroy the identity its holder is trying to recover.
 
 **Losing everything.** A holder who loses every device and the kit has lost the DID. They
 start a new one (section 2.6). With the old keys gone there is no key link to make, so
@@ -602,7 +657,8 @@ delegation and the DID's root before accepting a leaf.
 - **What members learn.** A group's members see how many leaves a DID has in that group,
   and nothing else. No list of devices exists outside groups.
 - **Own leaves.** Any member MAY commit leaves certified by its own DID and remove its own
-  DID's leaves; roles still govern adding and removing other DIDs. A device that recovered
+  DID's leaves, including leaves of its DID that another device made, which is how a
+  surviving device cuts a stolen sibling out (section 2.5); roles still govern adding and removing other DIDs. A device that recovered
   (section 2.5) rejoins by an external commit that removes its DID's stale leaf in the
   same commit.
 - **After a revocation.** Each device updates its leaves under the new operational key.
@@ -837,7 +893,15 @@ PV-03 (linking identities).
    object that later objects build on. How a reader shows the gap, and whether later objects
    that build on it stay valid, is left to the 0.3 implementation.
 
-3. **A contest window after a root rotation.** did:plc lets a higher-priority key undo an
+3. **Recovery hints that outlive the kit.** The kit's list of parties is a snapshot. A
+   device could keep an up-to-date list, sealed under a key the kit can derive, on servers
+   it uses, stored under a locator derived from that key and uploaded without
+   authenticating as the DID, so that no server can tie the blob to the DID. It would
+   narrow the residual risk of section 2.3 item 5 after a total loss. It costs one more
+   secret on every device, a storage endpoint that accepts anonymous writes (priced by
+   proof-of-work), and timing that a server could still correlate.
+
+4. **A contest window after a root rotation.** did:plc lets a higher-priority key undo an
    operation for 72 hours. jig could hold changes of standing authorised under a new root
    for a window, so that a holder whose kit was stolen can answer before the thief's
    rotation moves their standing. It costs latency on every legitimate recovery, and a kit
@@ -869,6 +933,8 @@ The transport work is on `feat/pq-transport`.
 
 Added with the implementation, under `jep/vectors/0013/`:
 - `k` DIDs for an SLH-DSA root and, for the kill rule, an ML-DSA-87 root;
+- a retirement signed by the next root, one signed by the current root, and one whose key
+  does not match `next`, the last two of which MUST be refused;
 - a recovery: rotation N + 1 marked compromised with `keep`, a new delegation revoking the
   old operational key, and objects under a thief's delegation from root N, which MUST be
   refused;
