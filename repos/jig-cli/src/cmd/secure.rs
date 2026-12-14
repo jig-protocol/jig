@@ -215,6 +215,8 @@ pub async fn connect_pinned(server: &str, identity: Identity) -> Result<Client> 
             .map(|p| p.links.clone())
             .unwrap_or_default(),
         carried: pins.carried_signers(server),
+        stopped: pins.stopped_channels(),
+        on_channel_fork: Some(crate::cmd::trust::channel_fork_hook(server)),
         owners: pins.owners(server),
         moves: pins.moves(server),
     };
@@ -408,8 +410,9 @@ enum Forwarded {
 
 /// Hold `page` to `chain`: each block's record must be the next one after
 /// the chain's head. Moves the head along as it goes.
-fn continues(chain: &mut ChannelChain, page: &[DeliveredBlock]) -> Result<(), String> {
-    for d in page {
+fn continues(chain: &mut ChannelChain, page: &[DeliveredBlock]) -> Result<Vec<usize>, String> {
+    let mut skipped = Vec::new();
+    for (i, d) in page.iter().enumerate() {
         let Some(record) = &d.ingest else {
             return Err(format!("block {} has no sequencer record", d.delivery_cid));
         };
@@ -422,10 +425,27 @@ fn continues(chain: &mut ChannelChain, page: &[DeliveredBlock]) -> Result<(), St
             Ok(Step::Behind) => {
                 return Err(format!("record {} is not after this device's", record.seq));
             }
+            // Signed, as it says, by a sequencer the channel moved away from,
+            // at a position past the move (JEP-0005 rule 11a): not the
+            // channel's record, so its block is left out of the page.
+            Err(jig_client::chain::ChainBreak::Superseded { .. })
+                if record.verify(&record.sequencer).is_ok() =>
+            {
+                skipped.push(i);
+            }
             Err(e) => return Err(e.to_string()),
         }
     }
-    Ok(())
+    Ok(skipped)
+}
+
+/// `page` without the blocks at `skipped` ([`continues`]).
+fn without(page: &[DeliveredBlock], skipped: &[usize]) -> Vec<DeliveredBlock> {
+    page.iter()
+        .enumerate()
+        .filter(|(i, _)| !skipped.contains(i))
+        .map(|(_, d)| d.clone())
+        .collect()
 }
 
 /// Who may sign `channel_id`'s records on `server`, for [`ChannelChain`]: a
@@ -2024,6 +2044,9 @@ impl Secure {
     /// ([`history_reaches`]) or to the start of the channel.
     pub async fn sync(&self, slug: &str) -> Result<Synced> {
         let key = self.pin(slug).await?;
+        // A channel stopped on this device is not read, and nothing of it is
+        // applied to the group, from any server.
+        crate::cmd::trust::refuse_if_stopped(&Pins::load(&Pins::default_path())?, &key)?;
         let Some(head) = self.session.head(&self.server, &key)? else {
             let delivered = self.newest_to_epoch(slug).await?;
             return self.process(slug, &delivered);
@@ -2033,15 +2056,14 @@ impl Secure {
             .history_page(slug, SINCE_HEAD_FIRST_PAGE, Page::Newest)
             .await?;
         if let Some(at) = position_of(&newest, &head) {
-            let delivered = &newest[at + 1..];
-            let chain = self.hold_to_head(slug, delivered)?;
-            return self.process_with(slug, delivered, chain.as_ref());
+            let (chain, delivered) = self.hold_to_head(slug, &newest[at + 1..])?;
+            return self.process_with(slug, &delivered, chain.as_ref());
         }
         if !self.pages_forward().await? {
             let (delivered, reached) = self.back_to(slug, &head, newest).await?;
-            let chain = match reached {
+            let (chain, delivered) = match reached {
                 true => self.hold_to_head(slug, &delivered)?,
-                false => None,
+                false => (None, delivered),
             };
             return self.process_with(slug, &delivered, chain.as_ref());
         }
@@ -2080,9 +2102,9 @@ impl Secure {
             Some(at) => (newest[at + 1..].to_vec(), true),
             None => self.back_to(slug, head, newest).await?,
         };
-        let chain = match reached {
+        let (chain, delivered) = match reached {
             true => self.hold_to_head(slug, &delivered)?,
-            false => None,
+            false => (None, delivered),
         };
         self.replay_into(slug, replayed, &delivered);
         self.move_head_with(slug, &delivered, chain.as_ref())
@@ -2213,9 +2235,10 @@ impl Secure {
                     Err(why) => Err(why),
                 },
             };
-            if let Err(why) = continued {
-                return Ok(broken(replayed, why));
-            }
+            let page = match continued {
+                Ok(skipped) => without(&page, &skipped),
+                Err(why) => return Ok(broken(replayed, why)),
+            };
             // Whatever the chain says, a walk forward never meets a block
             // twice: one that does would never end.
             if page
@@ -2324,19 +2347,19 @@ impl Secure {
         &self,
         slug: &str,
         delivered: &[DeliveredBlock],
-    ) -> Result<Option<ChannelChain>> {
+    ) -> Result<(Option<ChannelChain>, Vec<DeliveredBlock>)> {
         let Some(mut chain) = self.chain_from_head(slug)? else {
-            return Ok(None);
+            return Ok((None, delivered.to_vec()));
         };
         match continues(&mut chain, delivered) {
-            Ok(()) => Ok(Some(chain)),
+            Ok(skipped) => Ok((Some(chain), without(delivered, &skipped))),
             Err(why) => {
                 eprintln!(
                     "warning: {}'s history of {slug} after this device's last block is not \
                      whole ({why}); a message in it may never be readable on this device",
                     self.server
                 );
-                Ok(None)
+                Ok((None, delivered.to_vec()))
             }
         }
     }
@@ -3237,6 +3260,24 @@ mod tests {
         let mut saved = ChainHead::of(&r2);
         saved.moves = chain.moves().to_vec();
         super::continues(&mut chain_at(saved), &[delivered(&after_block, r3.clone())]).unwrap();
+        // Past the move, a record the old sequencer signs is left out of the
+        // page and the new sequencer's next one still continues it; one that
+        // names the old sequencer but does not verify breaks it.
+        let past = || {
+            let mut saved = ChainHead::of(&r2);
+            saved.moves = chain.moves().to_vec();
+            chain_at(saved)
+        };
+        let stale = sign(&old, 3, &after_block.cid(), r2.hash());
+        let page = [
+            delivered(&after_block, stale.clone()),
+            delivered(&after_block, r3.clone()),
+        ];
+        assert_eq!(super::continues(&mut past(), &page).unwrap(), vec![0]);
+        assert_eq!(super::without(&page, &[0]).len(), 1);
+        let mut forged = stale;
+        forged.ingest_wall_ms += 1;
+        assert!(super::continues(&mut past(), &[delivered(&after_block, forged)]).is_err());
         // From the record alone, the new sequencer's record is refused.
         assert!(
             super::continues(
