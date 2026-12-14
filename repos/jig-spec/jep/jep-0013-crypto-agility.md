@@ -25,7 +25,9 @@ It specifies:
    verifier takes the algorithm from the signer's DID, never from the signed object.
 2. **One DID form.** The DID is a hash of an algorithm tag and a hash-based root key
    (SLH-DSA). The root delegates ML-DSA-87 operational keys, so the DID survives a rotation
-   of the operational keys, and a pre-rotation commitment lets the root itself rotate.
+   of the operational keys, and a pre-rotation commitment, kept offline in a recovery kit,
+   lets the root itself rotate. Devices share one operational key, and nothing records a
+   DID's keys or devices where a stranger can look them up, so key ablation holds.
 3. **ML-DSA-87 for every other signature:** blocks, records, receipts, attestations, the
    handshake, request proofs and the admission proof. Each has a size budget, and request
    proofs move out of HTTP headers.
@@ -78,6 +80,10 @@ delegate new keys.
 
 - Every signature, key exchange and AEAD in jig 0.3 is post-quantum or 256-bit symmetric.
 - An identity keeps its DID through rotation of its operational keys and of its root.
+- A holder can add a device and survive losing one, including the one holding the root,
+  from first run.
+- Nothing is keyed by DID outside the parties a DID acts with: no home server, no
+  per-identity log, no device list. A holder can drop a DID and start an unlinkable one.
 - One ciphersuite, one signature algorithm per role, and nothing to negotiate down to.
 
 ## Non-goals
@@ -167,21 +173,35 @@ The root key signs one kind of object, a **delegation**: a COSE_Sign1 with domai
 - the DID;
 - the root key's sequence number (section 2.3);
 - the operational public key and its algorithm (`ml-dsa-87`);
-- the operational key's purpose: `sign` (blocks, records and every other signature) or
-  `mls` (the MLS leaf signature key, section 4.3);
 - an issue time, and optionally an expiry;
 - the hashes of operational keys it revokes.
 
-Everything else is signed by an operational key. A signed object names its operational key
-by the BLAKE3-256 hash of the delegation, not by carrying the key. A verifier fetches the
-delegation once, checks it against the DID's current root, and caches it.
+Everything else is signed by an operational key, MLS leaf certificates included (section
+4.3). A signed object names its operational key by the BLAKE3-256 hash of the delegation,
+not by carrying the key. A verifier fetches the delegation once, checks it against the
+DID's current root, and caches it.
 
-Delegations are served:
+**One operational key per identity, not per device.** A holder SHOULD keep exactly one
+unrevoked delegation at a time, and every device it pairs holds that one operational key
+(section 2.5). A delegation therefore says nothing about how many devices a DID has, and an
+object says nothing about which device signed it.
 
-- by the identity's home server, at a well-known path keyed by DID;
-- by any server that stores an object the key signed, alongside that object, so a reader
-  never needs the signer's home server to be online;
-- in the handshake, for the server's own identity (section 3.2).
+**Where delegations come from.** A DID has no home server (JEP-0004, JEP-0005 rule 4), and
+nothing serves a DID's keys by DID. A delegation, with the root rotations that lead to the
+root that signed it (section 2.3), travels:
+
+- alongside every object that names it: a server that stores an object stores its
+  signer's delegation and rotations with it, and serves them by hash, so a reader never
+  needs the signer, or any server the signer chose, to be online;
+- with the signer's first authenticated request to a server, and in the handshake for a
+  server's own identity (section 3.2);
+- from a nameserver holding one of the DID's aliases, beside the attestation, as the
+  holder's latest `key-update` (section 2.3), if the holder registered a name there.
+
+A server or nameserver MUST NOT serve a DID's delegations or rotations looked up by DID,
+except a nameserver serving them beside an alias the holder registered with it. It MUST NOT enter them into a log
+or index keyed by DID. Delegations and rotations reach the parties a DID acts with, and no
+one else.
 
 A delegation is about 32.5 KB with an SLH-DSA root: a 29,792-byte signature, a 2,592-byte
 key, and fields. It is fetched once per operational key, not once per object.
@@ -194,13 +214,17 @@ control:
 - An object signed by a revoked key stays valid only if a server receipt or `ingest` record
   for the object is included in a witnessed checkpoint (JEP-0009 rule 33, counted at the
   ruleset's `witness_threshold`) whose group time is earlier than the group time of the
-  first witnessed checkpoint that includes the revoking delegation. A position in an
-  unwitnessed log, or one compared across two logs, is not evidence. A checkpoint from a log
-  with no witnesses (`witness_threshold` of 0) is not witnessed for this purpose, since its
-  time is its owner's.
+  first witnessed checkpoint, of a log the verifier holds, that includes the revoking
+  delegation. A position in an unwitnessed log, or one compared across two logs, is not
+  evidence. A checkpoint from a log with no witnesses (`witness_threshold` of 0) is not
+  witnessed for this purpose, since its time is its owner's.
 - Every other object signed by a revoked key is refused, whatever time it claims.
 - An object that was accepted before the revocation and has no such evidence is refused
   when it is next verified. A holder who revokes a key accepts that cost.
+
+The logs here are the logs of channels and servers, which carry objects. The revoking
+delegation enters them because the holder posts it there (section 2.3, "Telling the
+parties a DID acts with"), not because any log tracks the DID.
 
 ### 2.3 Root rotation and the kill rule
 
@@ -215,27 +239,37 @@ valid when `compromised` is true (item 3 below). `keep` MUST be empty when `comp
 false.
 
 The point is that a stolen current root key cannot rotate the identity to an attacker's key:
-the attacker would also need the next key, which the holder keeps offline and has never
-used. The root's sequence number counts rotations, and every delegation names the sequence
-number of the root that signed it. A rotation may change the algorithm, which is how a root
-moves off ML-DSA-87 under the kill rule, or off a broken SLH-DSA parameter set.
+the attacker would also need the next key, which the holder keeps offline, in the recovery
+kit (section 2.5), and has never used. The root's sequence number counts rotations, and
+every delegation names the sequence number of the root that signed it. A rotation may
+change the algorithm, which is how a root moves off ML-DSA-87 under the kill rule, or off a
+broken SLH-DSA parameter set.
 
-**Root freshness.** Pre-rotation protects the future, not a verifier's stale view of the
-present. A verifier that has not seen rotation N would accept delegations signed by a root
-the holder has already rotated away from, possibly because it was stolen. So:
+**Telling the parties a DID acts with.** Pre-rotation protects the future, not a verifier's
+stale view of the present. jig keeps no record of a DID's rotations anywhere a stranger can
+look them up (section 2.2), so a rotation or revocation reaches verifiers the way any
+statement does: the holder posts it to the parties it acts with. When the holder rotates
+the root or revokes an operational key, its client posts a **`key-update`** (the rotation,
+the new delegation, or both) to:
 
-1. **Rotations and delegations are logged.** Each identity's root rotations and delegations
-   form an append-only log, ordered by sequence number. The identity's home server serves it
-   at a well-known path keyed by DID. Servers and nameservers also enter rotations and
-   delegations they see in their transparency logs (JEP-0009), so the current sequence can
-   be learned from witnesses as well as from the home server.
-2. **Sequence numbers only go up.** Once a verifier has seen rotation N, it refuses every
-   rotation that does not extend the chain it holds. A delegation signed by an earlier root
-   k < N is accepted only if it is included in a witnessed checkpoint whose group time is
-   earlier than the group time of the first witnessed checkpoint that includes rotation
-   k + 1, the rotation that superseded its root. Every other delegation from a superseded
-   root is refused.
-3. **Rotation does not revoke, unless it says so.** A delegation that passes item 2 stays
+- every channel the DID is a member of, from the client's own list, as a block through
+  `ingest`;
+- every server it authenticates to, and every custodian holding its key packages;
+- every nameserver that holds one of its aliases, which serves it with the attestation;
+- any contact the holder chooses.
+
+A `key-update` names only the DID it updates. It ties no two DIDs together and says nothing
+about devices. Each party learns only that a DID it already deals with changed its key.
+
+Verifiers then apply these rules:
+
+1. **Sequence numbers only go up.** A verifier keeps, for each DID it has accepted anything
+   from, the newest root state it holds. Once it holds rotation N, it refuses every rotation
+   that does not extend the chain it holds. A delegation signed by an earlier root k < N is
+   accepted only if it is included in a witnessed checkpoint whose group time is earlier
+   than the group time of the first witnessed checkpoint, of a log the verifier holds, that
+   includes rotation k + 1. Every other delegation from a superseded root is refused.
+2. **Rotation does not revoke, unless it says so.** A delegation that passes item 1 stays
    valid after later rotations, and so do the objects that name it, until a delegation
    revokes its key (section 2.2). A rotation MAY mark the root it supersedes as compromised.
    Every delegation signed by that root is then revoked, except those the rotation lists by
@@ -244,19 +278,22 @@ the holder has already rotated away from, possibly because it was stolen. So:
    holder who leaves a legitimate delegation out of `keep` loses the objects signed under
    it. A holder who rotates because a root was stolen marks it compromised, and does not
    have to find each delegation the thief signed.
-4. **Refresh before first use.** Before a verifier accepts a delegation it has not seen
-   before, it refreshes the identity's root state from the newest witnessed checkpoint
-   (JEP-0009) it can obtain of a transparency log that carries the identity's rotations. The
-   checkpoint MUST be consistent with, and no older than, any checkpoint of that log the
-   verifier already holds. The home server's log counts only through its witnessed
-   checkpoints. A verifier that cannot establish that it holds the newest witnessed state it
-   can obtain falls under item 5.
-5. **Residual risk.** A verifier that can reach no witnessed source can only check a
-   delegation against the newest root state it already holds. If that state is stale, it
-   can accept a delegation from a superseded root. Such a verifier MUST treat the result
-   as provisional, MUST show it as such, and re-verifies once it can refresh. This applies
-   whenever item 4 cannot be met, not only when no witnessed source is reachable. A provisional
-   delegation is good for display only: it MUST NOT authorise a change of state.
+3. **Servers enforce what they have seen.** A server that holds rotation N for a DID MUST
+   refuse, at `ingest` and at authentication, any new object or request under a delegation
+   from a root below N that item 1 does not accept, and MUST attach the newest rotation it
+   holds when it serves that DID's objects. A rotation posted to a channel therefore stops
+   the old root there for every member, whatever each member's client has seen.
+4. **Standing moves only on current state.** A change of standing (a role, an alias
+   binding, a sequencer, a key link, an admission) authorised under a delegation the
+   verifier has not seen before MUST be checked against the newest root state the verifier
+   can obtain from the parties it shares with that DID: the channel's chain, the
+   nameserver's attestation, the server's stored rotations. A delegation the verifier
+   cannot so check is good for display only and MUST NOT authorise a change of state.
+5. **Residual risk.** A verifier the holder never told, and that shares no channel, server
+   or nameserver with the DID, can accept a delegation from a stolen root the holder has
+   since rotated away from. Such a verifier holds no standing the DID earned (item 4), so
+   what the thief gains there is what a fresh DID would get (section 2.6). The spec says so
+   plainly: propagation is bounded by where the DID acts, not by any global guarantee.
 
 **The kill rule.** If no SLH-DSA implementation has passed the gate in section 6 when 0.3
 is cut, the root algorithm is `ml-dsa-87`, and the DID's `alg` says so. The DID form,
@@ -278,7 +315,7 @@ cost. In favour:
   replaced without a new identity, without a key link, and without every contact re-pinning.
 - A lattice break leaves identities intact. Holders sign new delegations to whatever
   replaces ML-DSA, under a root whose security does not depend on lattices.
-- The root can live offline, used only to delegate and rotate.
+- The next root lives offline, in the recovery kit, used only to rotate.
 
 Against:
 - **Size.** A 29,792-byte signature on every delegation, and 32.5 KB to fetch per
@@ -325,6 +362,97 @@ JEP-0012's envelope and its DID rule as follows, and leaves the rest of JEP-0012
   context (section 1, rule 5).
 - A verifier checks each signer's delegation against that DID's root (sections 2.2 and 2.3)
   before it checks the signature.
+
+### 2.5 Devices and recovery
+
+Keys live on the holder's devices and in the holder's recovery kit, never on a server
+(Decided, DJ, 2026-12-14). Each device seals what it holds at rest (the `.jigkey` envelope,
+`src/crypto.md`). The root and the operational key are sealed as separate files.
+
+**First run.** The client:
+
+1. generates root 0, the next root key, and an operational key, and computes the DID
+   (section 2.1);
+2. keeps root 0 and the operational key on this device, the **root device**;
+3. offers to write the **recovery kit**: the next root's private key and the DID, sealed
+   under a passphrase of the kit's own (Argon2id at full strength), to be kept off the
+   device. Once the kit is written and opened again to check it, the client deletes the
+   next root key from the device. The next root key MUST NOT stay on the same device as the
+   current root once a kit exists, or pre-rotation protects nothing.
+4. If the holder declines, the client keeps the next root key on the device under a
+   passphrase-only slot, shows that the identity has no offline recovery, and offers the
+   kit again later. Until then, whoever takes the device and its passphrase takes the
+   identity.
+
+**Pairing a device.** Pairing copies the operational key; it creates no delegation, so no
+verifier can tell that a device was added.
+
+1. The new device shows a one-time ML-KEM-1024 encapsulation key, as text or a QR code.
+2. A device holding the operational key encapsulates to it and sends, sealed under the
+   shared secret with AES-256-GCM: the operational key, its delegation with the rotations
+   behind it, and the paired device list (below). The user moves it over any channel, a
+   server mailbox included.
+3. Both screens show a short authentication string derived from the KEM transcript, and
+   the user confirms that they match.
+4. The new device seals what it received under its own slots. No server learns that a
+   pairing happened.
+
+Each paired device keeps its own long-term ML-KEM-1024 key and the list of its siblings'
+keys, held only on the holder's devices, so that a later operational key can be pushed to
+every remaining device. The root stays on the root device. A holder MAY move it to
+another device by the same pairing, with an explicit choice; there is still one root
+device at a time.
+
+**Losing or removing a device that is not the root device.** The root device signs a new
+delegation whose `revokes` lists the old operational key, pushes the new key to each
+remaining sibling, and posts a `key-update` (section 2.3). Each device then updates its
+MLS leaves (section 4.3).
+
+**Losing the root device.** From any device, or a new one, the holder opens the kit and:
+
+1. signs root rotation N + 1 with the kit's key, marked `compromised`, listing in `keep`
+   the delegations the holder made under root N, so the objects they signed stay valid
+   under the evidence rule of section 2.2 while a thief's delegations die with the root;
+2. signs, as root N + 1, a new delegation that revokes the old operational key;
+3. generates a new next root key and writes a new kit. The old kit now holds the current
+   root: the client says so and asks the holder to destroy it;
+4. posts a `key-update`, and pushes the new operational key to the remaining siblings.
+
+The device that recovered is the root device from then on.
+
+**Losing everything.** A holder who loses every device and the kit has lost the DID. They
+start a new one (section 2.6). With the old keys gone there is no key link to make, so
+contacts and standing are re-established as for any new DID.
+
+**A stolen kit.** The kit is the identity's last word: whoever opens it can rotate the
+root. Its passphrase is its only protection, which is why the kit takes a passphrase of its
+own at full Argon2id strength, and why the client never stores that passphrase.
+
+### 2.6 Ablation and identities with no standing
+
+A DID belongs to its holder, and the holder may drop it. **Key ablation** is the holder
+discarding a DID, under pressure to tie it to a person or for any other reason, and starting
+another that nobody can link to it unless the holder signs a key link (JEP-0012). The
+identity layer is built so that ablation stays possible:
+
+- Nothing is keyed by DID outside the parties a DID acts with: no home server, no
+  per-identity log, no index of delegations or devices (sections 2.2 and 2.3).
+- A delegation carries no history and no device count. A new DID's delegations look like
+  any other's.
+- No two DIDs are tied by anything but a key link, which only the holder signs, to the
+  audience they choose.
+
+So making a DID is free: a client needs no server, nameserver, registration or fee to mint
+one. That is deliberate, and it means most servers will see DIDs with no standing for as
+long as they run. The defense is not in the identity layer. A DID with no standing is
+allowed little: admission proof-of-work (JEP-0008), rate limits, and the ruleset's tiers
+(JEP-0009, JEP-0014) decide what it may do, and standing has to cost time or work to earn,
+so that minting DIDs in bulk buys an attacker nothing. Standing belongs to one DID and does
+not follow a holder to another unless they link it, which is the price of ablation and
+its point.
+
+**`--anon` identities** (D20) are DIDs whose next root key is generated and discarded at
+first run. They never rotate, never pair, and have no kit; their holder ablates instead.
 
 ## 3. Signed artefacts
 
@@ -440,11 +568,27 @@ contract names it (JEP-0005, D12). A server that cannot speak it is refused.
 
 ### 4.3 The MLS leaf key
 
-The MLS leaf's signature key is an operational key with purpose `mls`, delegated by the
-root (section 2.2). The credential carries the DID and the delegation's hash, and a member
-checks the delegation before accepting a leaf. This separates the leaf key from the identity
-key, which also answers JEP-0001 open question 4 (multi-device, and rotation without
-rejoining): a device is a delegation, and rotating it is a new delegation and a leaf update.
+RFC 9420 section 7.3 requires every leaf's signature key to be unique, so neither a device
+nor a group can use the operational key as its leaf key. Instead each key package gets a
+fresh ML-DSA-87 leaf key, and the operational key signs a **leaf certificate**: a
+COSE_Sign1 with domain `jig-mls-leaf-v1` over the DID and the leaf public key. The
+credential carries the DID and the certificate. A member checks the certificate, its
+delegation and the DID's root before accepting a leaf.
+
+- **No cross-group correlation.** Key packages are single-use, so each group sees a
+  different leaf key for each device. A device cannot be followed from one group to
+  another by its leaf key.
+- **What members learn.** A group's members see how many leaves a DID has in that group,
+  and nothing else. No list of devices exists outside groups.
+- **Own leaves.** Any member MAY commit leaves certified by its own DID and remove its own
+  DID's leaves; roles still govern adding and removing other DIDs. A device that recovered
+  (section 2.5) rejoins by an external commit that removes its DID's stale leaf in the
+  same commit.
+- **After a revocation.** Each device updates its leaves under the new operational key.
+  Any member MAY remove a leaf whose certificate is under a revoked delegation.
+
+A leaf certificate costs one ML-DSA-87 signature, about 4.7 KB, per key package. This
+answers JEP-0001 open question 4: multi-device and rotation without rejoining.
 
 ## 5. Symmetric cryptography, hashes and transport
 
@@ -567,12 +711,13 @@ implementation means an ML-DSA-87 root.
 0.3.0 is one release, shipped together with the crate rename. It contains all of:
 
 1. The signature-algorithm registry (section 1), with `ed25519` refused.
-2. `k` DIDs, delegations, root rotation and pre-rotation (section 2). Key generation stays
-   in `jig_core::crypto`, the one sanctioned keygen path.
+2. `k` DIDs, delegations, root rotation and pre-rotation, `key-update` posting, the
+   recovery kit at first run and ML-KEM pairing (section 2). Key generation stays in
+   `jig_core::crypto`, the one sanctioned keygen path.
 3. COSE successors for every raw signature, and `jig-kid` on every COSE object (section
    3.1).
 4. Re-derived size limits (section 3.2), and request proofs in the body (section 3.3).
-5. `mls-pq` as the only suite, the MLS leaf key as a delegated key, and the ciphersuite gate
+5. `mls-pq` as the only suite, leaf certificates under the operational key, and the ciphersuite gate
    with no ungated path (section 4).
 6. 256-bit keys everywhere and full-width hash identifiers, ML-KEM TLS that fails
    closed, and per-connection server authentication over the TLS exporter (section 5).
@@ -584,7 +729,8 @@ implementation means an ML-DSA-87 root.
 # Security Considerations (Zero-Trust)
 
 Threat-register rows: OP-03 (downgrade), OP-05 (content disclosure), OP-08 (key
-substitution), OP-02 (false handshake answers), ID-04 (keys at rest).
+substitution), OP-02 (false handshake answers), ID-04 (keys at rest),
+PV-03 (linking identities).
 
 - **0.2 history.** Under this posture, 0.2 ciphertext recorded by anyone is exposed, and
   0.2 signatures prove nothing. 0.3 cannot repair either. Holders should treat anything they
@@ -603,17 +749,18 @@ substitution), OP-02 (false handshake answers), ID-04 (keys at rest).
 - **Root compromise.** A stolen root key can sign delegations until the holder rotates.
   A rotation that marks the old root compromised revokes every delegation it signed except
   those the holder lists in `keep`, so the thief's operational keys stop being valid with
-  the rotation, wherever their delegations were logged (section 2.3, item 3). The refusal is
+  the rotation, wherever their delegations were logged (section 2.3, item 2). The refusal is
   retroactive: objects signed under those keys are refused even if they were witnessed
   before the rotation, because a compromised mark says the keys were never the holder's.
   Listing every legitimate delegation in `keep` is the holder's responsibility; one left out
   takes its objects with it.
   Pre-rotation stops it from rotating the identity away from the holder. After the rotation,
-  verifiers refuse its new delegations once they hold the rotation. How soon that happens
-  depends on how fresh the witnessed checkpoint a verifier refreshes from is (section 2.3,
-  item 4), so it is bounded by witnessing, not immediate. A home server alone cannot hide a
-  rotation, because a verifier refreshes only from witnessed state. A verifier that cannot get witnessed
-  state is the residual risk named there.
+  verifiers refuse its new delegations once they hold the rotation, which the holder posts
+  to every channel, server, custodian and nameserver the DID acts with, and which servers
+  then enforce for every member (section 2.3, items 3 and 4). A verifier the holder never
+  told can still accept the thief's delegations, but holds none of the DID's standing; that
+  is the residual risk named there. The root lives on the root device (section 2.5), so a
+  stolen root device is a stolen root, and the kit is the remedy.
 - **Backdated forgeries.** A stolen operational key can sign objects dated before its
   revocation, and a server the thief runs can log them anywhere in its own log. They are
   refused unless a witnessed checkpoint with an earlier group time than the revocation's
@@ -628,10 +775,29 @@ substitution), OP-02 (false handshake answers), ID-04 (keys at rest).
   2.3). Under the kill rule it does not.
 - **Size limits as denial of service.** Every size cap is checked before parsing, as
   `jig-core/src/bundle.rs` does today, and caps are re-derived from the registered sizes.
-- **Keys at rest.** The `.jigkey` envelope seals seeds of any length. The root key SHOULD be
-  sealed separately from operational keys, so that it can be kept offline. The next root key
-  MUST be stored apart from the current one, or pre-rotation protects nothing.
-- **Metadata.** The DID carries the root algorithm in the clear. That is accepted.
+- **Keys at rest.** The `.jigkey` envelope seals seeds of any length. The root key is
+  sealed separately from the operational key. The next root key MUST be stored apart from
+  the current one, in the recovery kit, or pre-rotation protects nothing (section 2.5).
+- **A shared operational key.** Every paired device holds the same operational key, so a
+  stolen device of any kind means a new delegation and a push to every sibling. That is the
+  cost of not publishing a device list: a per-device key would let one device be cut off
+  alone, and would tell every verifier how many devices the DID has and which one signed
+  each object.
+- **Attribution and ablation.** No party learns a DID's keys, devices or rotations except
+  the parties it acts with, and nothing ties two DIDs but a key link the holder signs
+  (sections 2.2, 2.3, 2.6). A `key-update` tells each party only what it already knew: that
+  this DID exists and acts there. A server that keeps every `key-update` it sees learns
+  that DID's rotation history in its own channels, and no more.
+- **Free identities.** Minting a DID costs nothing, so the identity layer is no defense
+  against bulk DIDs. Admission proof-of-work, rate limits and earned standing are (section
+  2.6). A server that gives a DID with no standing more than a fresh one would get has
+  chosen to.
+- **Pairing.** The pairing secret comes from ML-KEM-1024, and the user's comparison of the
+  short authentication string stops a relay that substitutes its own encapsulation key.
+  A user who skips the comparison can pair an attacker's device.
+- **Metadata.** The DID carries the root algorithm in the clear. That is accepted. A
+  delegation's issue time says when the current operational key was made, and the root's
+  sequence number says how many times the root has rotated. Neither names a device.
 
 # Open Questions
 
@@ -648,6 +814,12 @@ substitution), OP-02 (false handshake answers), ID-04 (keys at rest).
    chain). A revocation (section 2.2) or a compromised mark (section 2.3) can refuse an
    object that later objects build on. How a reader shows the gap, and whether later objects
    that build on it stay valid, is left to the 0.3 implementation.
+
+3. **A contest window after a root rotation.** did:plc lets a higher-priority key undo an
+   operation for 72 hours. jig could hold changes of standing authorised under a new root
+   for a window, so that a holder whose kit was stolen can answer before the thief's
+   rotation moves their standing. It costs latency on every legitimate recovery, and a kit
+   thief who also holds the root device can wait the window out.
 
 # Backwards Compatibility
 
@@ -675,6 +847,11 @@ The transport work is on `feat/pq-transport`.
 
 Added with the implementation, under `jep/vectors/0013/`:
 - `k` DIDs for an SLH-DSA root and, for the kill rule, an ML-DSA-87 root;
+- a recovery: rotation N + 1 marked compromised with `keep`, a new delegation revoking the
+  old operational key, and objects under a thief's delegation from root N, which MUST be
+  refused;
+- leaf certificates, including one under a revoked delegation, which MUST be refused;
+- the pairing transcript and its short authentication string for fixed ML-KEM keys;
 - delegations, revocations and root rotations, including a rotation whose key does not
   match its commitment, a delegation naming a root sequence below one already seen, an
   object signed by a revoked key with no earlier witnessed evidence, and a receipt for such
@@ -704,7 +881,11 @@ Suite vectors for `mls-pq` go in `repos/jig-spec/vectors/suites/`.
 The first draft (2026-10-25) was written with an LLM coding assistant from a survey of the
 code on `main`. This revision was drafted with an LLM coding assistant from DJ's decisions
 of 2026-12-03, the code on `main` (e7958e6), openmls_traits 0.6, and the public sources
-cited. It was reviewed by the author.
+cited. It was reviewed by the author. The identity revision (sections 2.2, 2.3, 2.5, 2.6
+and 4.3) was drafted with an LLM coding assistant from DJ's decisions of 2026-12-14 (no
+home server, no device ledger, root on the first device with the next root in a kit, free
+identities defended by proof-of-work and earned standing) and the 2026-10-18 identity
+lifecycle design.
 
 # Rejected Alternatives
 
@@ -725,6 +906,20 @@ cited. It was reviewed by the author.
   an assurance jig counts.
 - **ML-DSA-65.** Smaller (3,309-byte signatures, 1,952-byte keys), but category 3. jig uses
   category 5 throughout, so no primitive is the weak link and none needs revisiting first.
+- **A per-identity log served by a home server**, this JEP's previous draft. A DID has no
+  home server (JEP-0004, JEP-0005 rule 4). A log keyed by DID is a public record of every
+  key and device behind it, anyone can query it to attribute activity, and the holder can
+  neither move it nor leave it. It also would have tied a DID's whole history to one
+  server's availability.
+- **Delegations entered into transparency logs by DID.** The same record, spread across
+  servers instead of held by one.
+- **A delegation per device** (the previous draft's `mls` purpose). Every verifier would
+  learn how many devices a DID has and when each was added or revoked, and each object
+  would say which device signed it. Members of a group still see the DID's leaf count in
+  that group (section 4.3), and no one else does.
+- **The root kept offline only.** Devices would hold only the operational key, and every
+  new device would need the kit. Rejected for first-run friction (DJ, 2026-12-14).
+- **The X25519 pairing of the 2026-10-18 design.** X25519 is refused under this posture.
 - **A single ML-DSA-87 key per DID, with no separate root.** Smaller and simpler, and the
   kill rule falls back to it. Without a hash-based root a lattice break takes identities
   with it (section 2.3).
