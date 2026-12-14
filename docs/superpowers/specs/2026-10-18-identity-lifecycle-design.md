@@ -6,6 +6,13 @@
 end). The plan for milestone I1, which gates G2, is in
 [`plans/2026-10-18-identity-i1-keys-at-rest.md`](../plans/2026-10-18-identity-i1-keys-at-rest.md).
 No code yet.
+> **Superseded for 0.3 (2026-12-14).** JEP-0013 sections 2.2, 2.3, 2.5, 2.6 and 4.3 replace
+> Q1 (devices: shared operational key, ML-KEM pairing, leaf certificates) and the identity
+> half of Q2 and Q3 (a root that outlives operational keys, recovery by pre-rotated root in
+> a kit, `key-update` posted to the parties a DID acts with). The principles here stand: no
+> identity log, no device list, key ablation, the holder chooses who learns that two DIDs
+> are linked. The rest applies to 0.2 only.
+
 **Builds on:** the D11 handshake design (#136, JEP-0002, lane L7), the federation and
 naming design (#106, JEP-0004 and JEP-0005, lane F), the block ABI (#112, lane A) and
 capabilities (#117, lane C) designs, the
