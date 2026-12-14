@@ -2636,7 +2636,12 @@ impl Secure {
         for o in replay_order(opened) {
             let seen = self.session.observe_in(&self.server, Some(&channel), &o);
             match &seen {
-                Seen::Left { member, tidy: true } => r.left.push(member.clone()),
+                Seen::Left { member, tidy: true }
+                | Seen::Linked {
+                    old: member,
+                    tidy: true,
+                    ..
+                } => r.left.push(member.clone()),
                 // Back again since they left: nothing to tidy.
                 Seen::Added { member } => r.left.retain(|d| d != member),
                 _ => {}
@@ -2656,7 +2661,18 @@ impl Secure {
             .session
             .group_members(&self.server, &self.key(reference))
             .unwrap_or_default();
-        let tidy = r.left.into_iter().filter(|d| still.contains(d)).collect();
+        // A device a key link moved a place to holds no group yet: the old
+        // leaf it has to take out after rejoining is kept for it.
+        let linked = self
+            .session
+            .linked_from(&self.server, &self.key(reference))
+            .ok()
+            .flatten();
+        let tidy = r
+            .left
+            .into_iter()
+            .filter(|d| still.contains(d) || linked.as_ref() == Some(d))
+            .collect();
         Synced {
             lines: r.lines,
             tidy,
@@ -2743,7 +2759,135 @@ impl Secure {
 
     /// Commit the removal of a member who left. Losing the race to another
     /// member doing the same is success.
+    ///
+    /// A device whose key a key link moved `did`'s place to (JEP-0005 rule
+    /// 7b) holds no group yet: it first rejoins by its own external commit,
+    /// then commits `did`'s old leaf out, before it sends anything else.
     pub async fn tidy(&self, slug: &str, did: &str) -> Result<()> {
+        let key = self.key(slug);
+        let linked = self.session.linked_from(&self.server, &key)?;
+        if linked.as_deref() == Some(did) {
+            // In the group by this device's own join, or joined now: decided
+            // and done under one hold of the commit lock ([`Self::rejoin`]).
+            self.rejoin(slug).await?;
+        }
+        let tidied = self.tidy_out(slug, did).await;
+        if tidied.is_ok() && linked.as_deref() == Some(did) {
+            self.session.link_settled(&self.server, &key)?;
+        }
+        tidied
+    }
+
+    /// Join `slug`'s group by this device's own external commit, unless it
+    /// is in it already: what the new DID of a key link does, already on the
+    /// roster (JEP-0005 rule 7b). One retry on a stale epoch.
+    ///
+    /// Whether it is in, and the join, are decided and made under one hold
+    /// of the channel's commit lock, so two processes never both find no
+    /// group and both join, the second replacing the first's. A group from a
+    /// join whose answer never came is not proof of being in: it is settled
+    /// first, kept or dropped. Nothing under the lock takes it again:
+    /// `reconcile_join` syncs and reads the session, whose own store lock is
+    /// another file; `tidy_out` takes it through `commit` only after this
+    /// returns.
+    async fn rejoin(&self, slug: &str) -> Result<()> {
+        let _held = self.hold(slug).await?;
+        let key = self.key(slug);
+        if self.session.join_unconfirmed(&self.server, &key)?.is_some() {
+            self.reconcile_join(slug).await?;
+        }
+        if self.session.has_group(&self.server, &key)? {
+            return Ok(());
+        }
+        let me = self.identity.did_string();
+        for attempt in 0..2 {
+            let info = self.group_info(slug).await?;
+            let commit = self.session.prepare_join(&self.server, &key, &info)?;
+            let mut meta = serde_json::json!({"channel": slug, "member_did": me});
+            if let (Some(meta), serde_json::Value::Object(fields)) =
+                (meta.as_object_mut(), mls_fields(&commit))
+            {
+                meta.extend(fields);
+            }
+            let block = jig_client::blocks::build_with_metadata(
+                &self.identity,
+                jig_core::BlockKind::MemberAdd,
+                jig_core::HlcTimestamp::now_wall(self.identity.did().clone()),
+                meta,
+            );
+            self.session.join_sent(&self.server, &key, &block.cid())?;
+            match self.submit(&block).await {
+                Ok(_) => {
+                    self.session.join_landed(&self.server, &key)?;
+                    return Ok(());
+                }
+                // Turned down: the group it prepared was never the channel's.
+                Err(e) if refused(&e) => {
+                    let stale = e
+                        .downcast_ref::<Refused>()
+                        .is_some_and(|r| r.code == "STALE_EPOCH");
+                    self.session.discard_join(&self.server, &key)?;
+                    if !(stale && attempt == 0) {
+                        return Err(e.context(format!("rejoining {slug} under the new key")));
+                    }
+                }
+                // No answer, or one that says nothing of whether the server
+                // acted on it: history says whether the join landed.
+                Err(e) => {
+                    return match self.reconcile_join(slug).await {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err(e.context(format!("rejoining {slug} under the new key"))),
+                        Err(unsettled) => Err(
+                            e.context(format!("rejoining {slug} under the new key: {unsettled:#}"))
+                        ),
+                    };
+                }
+            }
+        }
+        unreachable!("the loop returns on its second attempt")
+    }
+
+    /// Whether the join this device sent to `slug` and saw no answer to
+    /// landed: its echo in history means it did, and its group is kept; a
+    /// sync that reads to the head without it means it did not, and the
+    /// group is dropped. Without such a sync, the join stays unconfirmed.
+    /// Called with the channel's commit lock held ([`Self::rejoin`]); never
+    /// takes it.
+    async fn reconcile_join(&self, slug: &str) -> Result<bool> {
+        let key = self.key(slug);
+        let Some(cid) = self.session.join_unconfirmed(&self.server, &key)? else {
+            return Ok(true);
+        };
+        let synced = self
+            .sync(slug)
+            .await
+            .context("no answer to the join; it is kept until a sync shows whether it landed")?;
+        if synced.cids.contains(&cid) {
+            self.session.join_landed(&self.server, &key)?;
+            return Ok(true);
+        }
+        if let Some(stop) = &synced.stopped {
+            return Err(self
+                .stopped_at(slug, stop)
+                .context("the join is kept until a sync past the stop shows whether it landed"));
+        }
+        // Dropped only if still pending as read: another process that read
+        // the echo meanwhile, and moved the head past it, settled it, and the
+        // group it kept is this device's.
+        match self.session.discard_join_if(&self.server, &key, &cid)? {
+            jig_client::secure::JoinDiscard::Discarded => Ok(false),
+            jig_client::secure::JoinDiscard::Settled => {
+                Ok(self.session.has_group(&self.server, &key)?)
+            }
+            // Sent by another process since: not known yet, so not used.
+            jig_client::secure::JoinDiscard::AnotherPending => Err(anyhow::anyhow!(
+                "another join to {slug} was sent meanwhile; it is kept until a sync shows \
+                 whether it landed"
+            )),
+        }
+    }
+
+    async fn tidy_out(&self, slug: &str, did: &str) -> Result<()> {
         let prepare = |s: &Session, key: &str| Ok(s.prepare_remove(&self.server, key, did)?);
         let block_for = |c: &Commit| {
             jig_client::blocks::build_member_remove(
@@ -2762,8 +2906,38 @@ impl Secure {
         }
     }
 
+    /// Take out the old leaves of key links in `slug` (JEP-0005 rule 7b),
+    /// this device's own and other members', before anything is sent or
+    /// anyone is added. A tidy-up that does not take a leaf out leaves the
+    /// session refusing to encrypt or add, never doing so for the old key.
+    pub async fn settle_links(&self, slug: &str) -> Result<()> {
+        let key = self.key(slug);
+        if let Some(old) = self.session.linked_from(&self.server, &key)? {
+            self.tidy(slug, &old)
+                .await
+                .with_context(|| format!("taking the old key's leaf out of {slug}"))?;
+        }
+        for old in self.session.linked_leaves(&self.server, &key)? {
+            self.tidy(slug, &old)
+                .await
+                .with_context(|| format!("taking {old}'s old leaf out of {slug}"))?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::settle_links`] after a sync, so a key link that landed since
+    /// this device last read `slug` is settled before an add rather than
+    /// refusing it.
+    pub async fn sync_and_settle_links(&self, slug: &str) -> Result<()> {
+        if let Some(stop) = self.sync(slug).await?.stopped {
+            return Err(self.stopped_at(slug, &stop));
+        }
+        self.settle_links(slug).await
+    }
+
     /// Encrypt and send `text`. Returns the block CID.
     pub async fn send(&self, slug: &str, text: &str) -> Result<String> {
+        self.settle_links(slug).await?;
         let (message, epoch) = self
             .session
             .encrypt(&self.server, &self.key(slug), text)
