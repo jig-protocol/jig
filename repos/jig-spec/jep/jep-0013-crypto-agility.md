@@ -511,9 +511,32 @@ could otherwise destroy the identity its holder is trying to recover.
 start a new one (section 2.6). With the old keys gone there is no key link to make, so
 contacts and standing are re-established as for any new DID.
 
+**Keeping the kit.** A kit that is lost with the device it was written on recovers
+nothing, so the client guides where it goes:
+
+1. **Always sealed.** A kit is never written unsealed, in any form. Its passphrase is its
+   own (at least 12 characters, Argon2id at full strength), separate from the device's
+   slots, and the client never stores it.
+2. **Somewhere else.** The kit has a file form and a text form (and a QR code of the text
+   form) that fit a password manager entry, a shared drive, a second device or paper. The
+   client recommends two places off this device, and says plainly that the passphrase
+   must not be kept beside the kit.
+3. **Proven, not assumed.** The client deletes the next root key from the device only after
+   the holder has opened the kit again from where they put it: the file chosen anew or the
+   text pasted back, with the passphrase typed again. A kit that has never been reopened
+   is not counted as a kit.
+4. **Checked again.** The client reminds the holder to verify the kit with its passphrase
+   (`jig keys verify` or its successor) every six months, and after every rotation, which
+   makes the old kit hold the current root and needs a new one.
+5. **Split, if wanted.** A client MAY split the kit into shares, any k of n of which open
+   it (Shamir secret sharing over the sealed kit's key), for holders who would rather keep
+   no single copy anywhere.
+
 **A stolen kit.** The kit is the identity's last word: whoever opens it can rotate the
-root. Its passphrase is its only protection, which is why the kit takes a passphrase of its
-own at full Argon2id strength, and why the client never stores that passphrase.
+root, and so take the identity over, or retire it. Taking over is the worse of the two, so
+splitting retirement from rotation into two kits would protect nothing: a separate retire
+key would guard the lesser harm. The kit's protection is its passphrase, the guidance
+above against a single synced copy, and the option to split it.
 
 ### 2.6 Ablation and identities with no standing
 
