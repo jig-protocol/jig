@@ -175,6 +175,20 @@ fn offer_recovery_kit(did: &str) -> Result<()> {
         let mut line = String::new();
         std::io::stdin().lock().read_line(&mut line)?;
         if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            // A kit on this machine's disk recovers nothing if the disk is
+            // lost: ask where, so it can go straight to a drive or a synced
+            // folder. Sealed either way (its own passphrase, full Argon2id).
+            print!(
+                "where? Best off this machine (a USB drive, a synced folder). [{}] ",
+                path.display()
+            );
+            std::io::stdout().flush()?;
+            let mut place = String::new();
+            std::io::stdin().lock().read_line(&mut place)?;
+            let path = match place.trim() {
+                "" => path,
+                p => PathBuf::from(p),
+            };
             let pass = super::passphrase::kit_passphrase(true)?;
             jig_client::identity::export_kit(
                 &jig_client::identity::default_keys_dir(),
@@ -185,8 +199,9 @@ fn offer_recovery_kit(did: &str) -> Result<()> {
             )
             .with_context(|| format!("writing a recovery kit for {did}"))?;
             println!(
-                "wrote {}. Move it off this machine now (a password manager, another \
-                 device), and keep its passphrase somewhere else. `jig keys verify` checks it",
+                "wrote {}, sealed under the kit passphrase. If it is on this machine, move it \
+                 off now (a password manager, another device); keep the passphrase somewhere \
+                 else. `jig keys verify` checks it",
                 path.display()
             );
             return Ok(());
