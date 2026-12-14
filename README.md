@@ -83,7 +83,7 @@ loopback and private tailnets.
 | History backfill on joining a channel (the client asks for the last 100 blocks; the server caps a request at 200; `?before=<cid>` pages further back) | Works. On an encrypted channel, only messages sent after you joined decrypt; a member who was away pages back to where it left off |
 | `GET /api/v1/channels/:slug/blocks`, `/healthz`, `/metrics` | Works |
 | Nameserver: alias register / resolve / rotate / renew | Works (`jig-nameserver`, `jig ns …`). `jig ns resolve` prints only verified answers, so the suffix needs a `[naming.delegations]` entry in `cli.toml` or a DNS-rooted delegation |
-| Server-to-server federation over WSS | Implemented: a channel reaches another server only by a share (`jig channel share`), and a `shared` channel is carried as ciphertext; covered by the share tests in [`v0_0_2_contract.rs`](repos/jig-server/src/v0_0_2_contract.rs) (`a_post_crosses_by_a_share_and_runs_only_on_its_owner`, and for ciphertext `a_shared_mls_channel_is_written_through_its_follower_and_read_at_its_owner`). No end-to-end integration test of the contract yet (F2 Task 11) |
+| Server-to-server federation over WSS | Implemented: a channel reaches another server only by a share (`jig channel share`), and a `shared` channel is carried as ciphertext; covered by the share tests in [`v0_0_2_contract.rs`](repos/jig-server/src/v0_0_2_contract.rs) (`a_post_crosses_by_a_share_and_runs_only_on_its_owner`, and for ciphertext `a_shared_mls_channel_is_written_through_its_follower_and_read_at_its_owner`). The owner can move a channel's sequencer to a carrying server (`jig channel move`), and chain heads are gossiped so a fork shows up. No end-to-end integration test of the contract yet (F2 Task 11) |
 | Email bridge (Resend) | Implemented in-process, but inbound mail is refused until the bridge can join a thread's MLS group (D25); see [`bridges/email/README.md`](repos/bridges/email/README.md) |
 | Wasm block execution **on the server** | `text-render` executes for real on plaintext channels: the server runs its canonical module and signs the `render_hash` ([`jig-pipeline/src/ingest.rs`](repos/jig-pipeline/src/ingest.rs), step 4). Encrypted content is never executed and gets a `sealed` receipt; control-plane kinds take a synthetic one |
 | Wasm block execution in the CLI (`jig block run`, `jig block test`) | Works for `jig:block` components, through the same component path as the server and client. A core module is refused; `jig block build` makes a component |
@@ -117,7 +117,8 @@ export PATH="$PWD/target/release:$PATH"
 
 Generate a config, then start the server. `--init-config` writes a commented template that
 binds `127.0.0.1:7117` and serves TLS with a certificate the server makes itself on first
-start; the channel commands need nothing beyond it:
+start (key exchange is post-quantum only: a client without ML-KEM key exchange gets
+`403 POST_QUANTUM_REQUIRED` on everything but the public routes); the channel commands need nothing beyond it:
 
 ```bash
 jig-server --init-config ~/.jig/config.toml
@@ -215,13 +216,13 @@ and lives at the repo root.
 | [`jig-server`](repos/jig-server/) | Reference server: WebSocket + HTTP, SQLite storage, federation, bridge hosting |
 | [`jig-client`](repos/jig-client/) | Client library: WSS connection, identity loading, bundle construction, block verification, encrypted-channel state |
 | [`jig-mls`](repos/jig-mls/) | MLS (RFC 9420) via `openmls`: the server's validating delivery service and the client's group member |
-| [`jig-cli`](repos/jig-cli/) | The `jig` binary — init, send, read, tail, chat, dm, channel, keys, ns, block |
+| [`jig-cli`](repos/jig-cli/) | The `jig` binary — init, server, send, read, tail, chat, dm, channel, keys, trust, receipt, ns, block |
 | [`jig-config`](repos/jig-config/) | Shared TOML config types and loader |
 | [`jig-nameserver`](repos/jig-nameserver/) | DID/alias registry: register, resolve, rotate, renew |
 | [`jig-runtime`](repos/jig-runtime/) | Wasmtime-based Wasm runtime: deterministic execution, fuel metering, receipts |
 | [`bridges/core`](repos/bridges/core/) | Common `Bridge` trait and context types |
 | [`bridges/email`](repos/bridges/email/) | In-process email bridge (Resend provider) |
-| [`text-block`](repos/text-block/) | The canonical `text-render` Wasm block (`wasm32-unknown-unknown`, embedded in the server; release tarballs also ship a `wasm32-wasip1` build) |
+| [`text-block`](repos/text-block/) | The canonical `text-render` Wasm block (`wasm32-unknown-unknown`, embedded in the server) |
 | [`integration-tests`](repos/integration-tests/) | Cross-component scenario tests: federation, TOFU mismatch, nameserver modes, persistence across restart, email bridge, TLS, encrypted channels |
 
 Not a Cargo member: [`repos/jig-spec/`](repos/jig-spec/), an mdBook protocol spec, still

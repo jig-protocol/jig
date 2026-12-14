@@ -1,6 +1,6 @@
 # Contributing to jig
 
-jig is pre-alpha. Read the status section of the [README](README.md) before you run a server anywhere reachable. v0.x has no compatibility guarantee.
+jig is pre-1.0 (v0.2). Read the status section of the [README](README.md) before you run a server anywhere reachable. v0.x has no compatibility guarantee.
 
 ## Getting started
 
@@ -52,7 +52,7 @@ Each git worktree has its own `repos/target/`, which grows to tens of GB. `scrip
 
 `cargo nextest run --workspace` needs no exported secrets. Stop any local `jig-server` on `127.0.0.1:7117` first: one CLI test expects that port to be closed.
 
-CI is [`.github/workflows/ci.yml`](.github/workflows/ci.yml). `workspace` runs fmt, clippy, and nextest on the v0.0.2 crate surface. `wasm-build` checks the canonical `text-block` module. `dependency-policy` runs `cargo deny check` (advisories, bans, licenses, sources) from the repository root.
+CI is [`.github/workflows/ci.yml`](.github/workflows/ci.yml). `workspace` runs fmt, clippy, and nextest on every workspace crate. `wasm-build` checks the canonical `text-block` module. `dependency-policy` runs `cargo deny check` (advisories, bans, licenses, sources) from the repository root.
 
 ## License
 

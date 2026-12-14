@@ -293,6 +293,13 @@ void process_session_key(uint8_t *key, size_t len) {
 
 **Only TLS 1.3** for all TLS-based transports. No TLS 1.2 or older.
 
+**Post-quantum key exchange only** for every jig endpoint (ML-KEM; see
+[Transports](transports.md#post-quantum-key-exchange-only) and [JEP-0013](https://github.com/jig-protocol/jig/blob/main/repos/jig-spec/jep/jep-0013-crypto-agility.md)
+section 5.2). A connection that negotiates a classical group is served only the public routes
+and gets `403 POST_QUANTUM_REQUIRED` everywhere else. A TLS terminator in front of jig counts
+as classical unless the operator states that it enforces post-quantum key exchange, so the
+nginx example below is not enough on its own.
+
 **Cipher suites:**
 
 - `TLS_AES_256_GCM_SHA384`

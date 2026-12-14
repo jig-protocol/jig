@@ -30,7 +30,8 @@ should not be read as a status page.
 
 | Path | Status | What it is |
 | --- | --- | --- |
-| [`superpowers/specs/`](superpowers/specs/) | HISTORICAL | Dated design documents — the shape of a change and why, written before implementation. The newest, [`2026-10-11-m2-mls-and-channel-dynamics-design.md`](superpowers/specs/2026-10-11-m2-mls-and-channel-dynamics-design.md), is the M2 plan: MLS, channel dynamics, M1 cleanup. |
+| [`superpowers/specs/`](superpowers/specs/) | HISTORICAL | Dated design documents — the shape of a change and why, written before implementation. [`2026-10-11-m2-mls-and-channel-dynamics-design.md`](superpowers/specs/2026-10-11-m2-mls-and-channel-dynamics-design.md) is the M2 plan (MLS, channel dynamics, M1 cleanup); the 2026-10-18 set covers the block ABI, capabilities, federation and naming, identity, reputation, pluggable suites and the handshake. |
+| [`investigations/`](investigations/) | HISTORICAL | Dated investigations: fuel portability across hosts (2026-08-11), the runtime, legacy and nameserver inventories (2026-10-18), and an admission flood (2026-10-25). |
 | [`superpowers/plans/`](superpowers/plans/) | HISTORICAL | Dated implementation plans derived from those specs, task by task. Useful for reconstructing intent; not maintained after a plan ships. |
 | [`archive/`](archive/) | HISTORICAL | Root-level docs that went stale. Each carries a header saying what it described and when. |
 

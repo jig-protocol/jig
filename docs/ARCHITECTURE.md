@@ -1,7 +1,7 @@
 # Architecture tour
 
 A map of the code for someone starting on jig. It names the crates, follows one block through
-the server, and points at the spec for each part. It describes `main` as of 2026-10-25; for what
+the server, and points at the spec for each part. It describes `main` as of 2026-12-14 (`fc08f91`); for what
 works and what does not, read [`RELEASE_READINESS.md`](RELEASE_READINESS.md) and the
 [threat register](../repos/jig-spec/src/threat-register.md). For where it is going, read
 [`ROADMAP.md`](ROADMAP.md).
@@ -14,7 +14,9 @@ docs, scripts, the installer and CI.
 - **Everything is a block:** a signed manifest, optionally with a Wasm component, addressed by a
   BLAKE3 CID.
 - **An identity is a key.** A `did:jig` is an ed25519 public key, and every signature is checked
-  against the DID itself. No registry is needed to verify one.
+  against the DID itself. No registry is needed to verify one. 0.3 replaces it with a
+  post-quantum DID in a flag day (D40,
+  [JEP-0013](../repos/jig-spec/jep/jep-0013-crypto-agility.md)).
 - **Servers are untrusted.** Clients pin what a server signed and fail closed on contradictions
   (D11).
 - **Channels are encrypted per channel.** The suite is fixed at creation; `mls` is the one real
@@ -115,6 +117,11 @@ rate limits sit in front of all of it.
 - **The server's TLS certificate** is vouched for by its DID
   ([`tls_binding.rs`](../repos/jig-core/src/tls_binding.rs)), published at `/.well-known/jig`.
   Clients and peers accept a self-signed certificate only through that binding.
+- **Key exchange is post-quantum only** (#530): every jig endpoint requires ML-KEM, and a
+  classical connection is served only an allowlist of public routes
+  ([`tls_policy.rs`](../repos/jig-pipeline/src/tls_policy.rs),
+  [`pq_gate.rs`](../repos/jig-server/src/pq_gate.rs)). The certificate and the DID binding are
+  still classical until 0.3.
 
 ## The handshake
 
@@ -127,6 +134,10 @@ server's DID and each channel's suite and creation block
 ([`jig-client/src/pins.rs`](../repos/jig-client/src/pins.rs)), checks the `ingest` record chain,
 and keeps contradictions as evidence ([`evidence.rs`](../repos/jig-client/src/evidence.rs)).
 Servers handshake with each other the same way, both sides proving their DID.
+Authored blocks carry `seen`, the latest `ingest` record their author verified, and clients and carriers gossip
+chain heads to each other so that a fork or an omission shows up (JEP-0002 rule 10,
+[`heads.rs`](../repos/jig-pipeline/src/heads.rs),
+[`v0_0_2_heads.rs`](../repos/jig-server/src/v0_0_2_heads.rs)).
 
 ## MLS
 
@@ -168,6 +179,15 @@ the DID's ed25519 key ([`credential.rs`](../repos/jig-mls/src/credential.rs) bin
   against the follower's mirror of the group's public state, and a commit or sealed message the
   mirror refuses stops the channel. A block of any other suite is refused. The build plan is
   [`2026-10-19-f2-channel-contract.md`](superpowers/plans/2026-10-19-f2-channel-contract.md).
+- **Sequencer moves** ([`sequencer_move.rs`](../repos/jig-core/src/sequencer_move.rs), JEP-0005
+  rule 11a): the owner moves a channel to a carrying server with a signed `sequencer-set`
+  (`jig channel move`); the old sequencer then refuses writes, and readers and clients follow
+  the move through the chain. Owner key links (rule 7b) travel beside an offer and carry roles
+  and membership to the owner's new key.
+- **Custody** ([`custody_policy.rs`](../repos/jig-pipeline/src/custody_policy.rs),
+  [`v0_0_2_custody.rs`](../repos/jig-server/src/v0_0_2_custody.rs), rules 21b and 21c): a DID's
+  key packages are released under a release policy that DID signed; other requests are held
+  for it to decide.
 
 ## Blocks and the runtime
 
@@ -204,7 +224,7 @@ Operating one: [`jig-nameserver/OPERATOR_GUIDE.md`](../repos/jig-nameserver/OPER
 | JEPs: one per protocol change, written before code | [`repos/jig-spec/jep/`](../repos/jig-spec/jep/), from the [template](../repos/jig-spec/jep/JEP-TEMPLATE.md); test vectors in [`jep/vectors/`](../repos/jig-spec/jep/vectors/) |
 | Security status, row by row | [Threat register](../repos/jig-spec/src/threat-register.md) |
 | JSON schemas, WIT, suite and block-ABI vectors | [`schemas/`](../repos/jig-spec/schemas/), [`wit/`](../repos/jig-spec/wit/), [`vectors/`](../repos/jig-spec/vectors/) |
-| Decisions (D1–D28) and open questions | [`ROADMAP.md`](ROADMAP.md) |
+| Decisions (D1–D40) and open questions | [`ROADMAP.md`](ROADMAP.md) |
 | Why something was built the way it was | [`docs/superpowers/specs/`](superpowers/specs/) (designs) and [`plans/`](superpowers/plans/) (build plans) |
 | Rationale behind the spec | [`docs/security/`](security/), the [whitepaper](whitepaper/trust-federation-identity.md) |
 

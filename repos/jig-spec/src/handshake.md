@@ -7,6 +7,11 @@
 > [JEP-0002](https://github.com/jig-protocol/jig/blob/main/repos/jig-spec/jep/jep-0002-handshake.md).
 > Where they differ, JEP-0002 is the direction. Encryption suites are specified in
 > [Encryption](encryption.md), not by the `crypto_suites` strings below.
+>
+> The classical suite strings below (`ed25519`, `x25519`) are not the plan past 0.2.
+> [JEP-0013](https://github.com/jig-protocol/jig/blob/main/repos/jig-spec/jep/jep-0013-crypto-agility.md)
+> refuses every classical algorithm from 0.3, and TLS key exchange is already post-quantum only
+> ([Transports](transports.md#post-quantum-key-exchange-only)).
 
 **Audience:** This chapter is for **protocol implementers** and **developers** building clients or servers. **End users** don't need to understand handshakes—your client handles this automatically. **Server operators** might care about the features and crypto suites their servers advertise.
 
