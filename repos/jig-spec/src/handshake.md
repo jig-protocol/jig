@@ -10,8 +10,9 @@
 >
 > The classical suite strings below (`ed25519`, `x25519`) are not the plan past 0.2.
 > [JEP-0013](https://github.com/jig-protocol/jig/blob/main/repos/jig-spec/jep/jep-0013-crypto-agility.md)
-> refuses every classical algorithm from 0.3, and TLS key exchange is already post-quantum only
-> ([Transports](transports.md#post-quantum-key-exchange-only)).
+> refuses every classical algorithm from 0.3. Already, a connection whose TLS key exchange is
+> classical is served only the public routes, and every other request gets
+> `403 POST_QUANTUM_REQUIRED` ([Transports](transports.md#post-quantum-key-exchange-only)).
 
 **Audience:** This chapter is for **protocol implementers** and **developers** building clients or servers. **End users** don't need to understand handshakes—your client handles this automatically. **Server operators** might care about the features and crypto suites their servers advertise.
 

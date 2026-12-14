@@ -263,7 +263,7 @@ Still to do in this phase:
 
 - **Post-quantum flag day (D40,
   [JEP-0013](../repos/jig-spec/jep/jep-0013-crypto-agility.md)):** ML-DSA-87 signatures, `k`
-  DIDs rooted in SLH-DSA, one MLS suite (ML-KEM-1024, AES-256-GCM, SHA-384, ML-DSA-87) and
+  DIDs rooted in SLH-DSA (ML-DSA-87 if no SLH-DSA implementation passes the gate by 0.3), one MLS suite (ML-KEM-1024, AES-256-GCM, SHA-384, ML-DSA-87) and
   256-bit symmetric keys. 0.3 reads no 0.2 identity, signature or channel, and ships with the
   crate rename.
 - The **Wasm Component Model + WIT** as the block ABI.

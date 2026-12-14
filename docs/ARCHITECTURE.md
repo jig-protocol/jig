@@ -134,8 +134,11 @@ server's DID and each channel's suite and creation block
 ([`jig-client/src/pins.rs`](../repos/jig-client/src/pins.rs)), checks the `ingest` record chain,
 and keeps contradictions as evidence ([`evidence.rs`](../repos/jig-client/src/evidence.rs)).
 Servers handshake with each other the same way, both sides proving their DID.
-Authored blocks carry `seen`, the latest `ingest` record their author verified, and clients and carriers gossip
-chain heads to each other so that a fork or an omission shows up (JEP-0002 rule 10,
+Authored blocks carry `seen`, the latest `ingest` record their author verified. Heads go from a
+client back to the server it read them from, between a follower and the owner, and from the
+owner to the servers holding a share, so a fork shows up where a record reaches a member by a
+path the sequencer does not control. A client on two servers does not yet carry heads from one
+to the other (OP-06; JEP-0002 rule 10,
 [`heads.rs`](../repos/jig-pipeline/src/heads.rs),
 [`v0_0_2_heads.rs`](../repos/jig-server/src/v0_0_2_heads.rs)).
 
@@ -186,8 +189,9 @@ the DID's ed25519 key ([`credential.rs`](../repos/jig-mls/src/credential.rs) bin
   and membership to the owner's new key.
 - **Custody** ([`custody_policy.rs`](../repos/jig-pipeline/src/custody_policy.rs),
   [`v0_0_2_custody.rs`](../repos/jig-server/src/v0_0_2_custody.rs), rules 21b and 21c): a DID's
-  key packages are released under a release policy that DID signed; other requests are held
-  for it to decide.
+  key packages are released under a release policy that DID signed, and other requests are
+  held for it to decide. A DID with no signed policy falls back to the server's `[custody]
+  release`: `open` (the default) releases to any admitted request, `closed` to none.
 
 ## Blocks and the runtime
 
