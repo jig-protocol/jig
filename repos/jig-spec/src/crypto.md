@@ -185,7 +185,7 @@ ed25519:v1:PkQx7TfHJ_3eLZ8YxH4YGJLXVJsJcZjYh7x_VJLXVJs
 
 **Future-proofing:** superseded by [JEP-0013](https://github.com/jig-protocol/jig/blob/main/repos/jig-spec/jep/jep-0013-crypto-agility.md). From 0.3 every
 classical algorithm (Ed25519, X25519, P-256) is refused by name, signatures are ML-DSA-87 under
-an SLH-DSA identity root, and nothing negotiates down. 0.3 reads no 0.2 identity, signature or
+an SLH-DSA identity root (ML-DSA-87 if no SLH-DSA implementation passes the gate by 0.3), and nothing negotiates down. 0.3 reads no 0.2 identity, signature or
 channel. This chapter is rewritten when JEP-0013 is accepted.
 
 **For implementers:** Don't hardcode algorithm names. Parse the version prefix and reject unknown versions.
