@@ -290,10 +290,11 @@ Verifiers then apply these rules:
 1. **Sequence numbers only go up.** A verifier keeps, for each DID it has accepted anything
    from, the newest root state it holds. Once it holds rotation N, it refuses every rotation
    that does not extend the chain it holds. A delegation signed by an earlier root k < N is
-   accepted only if rotation k + 1 lists it in `keep`, or, when that rotation is not marked
-   compromised, if it is included in a witnessed checkpoint whose group time is earlier
-   than the group time of the first witnessed checkpoint, of a log the verifier holds, that
-   includes rotation k + 1. Every other delegation from a superseded root is refused. A
+   accepted only if rotation k + 1 lists it in `keep`, or if it is included in a witnessed
+   checkpoint whose group time is earlier than a cut-off: the group time of the first
+   witnessed checkpoint, of a log the verifier holds, that includes rotation k + 1 when that
+   rotation is not marked compromised, and its `compromised_since` when it is (a compromised
+   rotation without `compromised_since` has no cut-off, and only `keep` applies). Every other delegation from a superseded root is refused. A
    holder therefore lists its current delegations in `keep` at every rotation, so that an
    ordinary rotation leaves its operational key working, and a stranger with a stale view
    cannot slip in a delegation from the old root.
