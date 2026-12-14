@@ -64,12 +64,13 @@ here is appended to the issuing nameserver's log (JEP-0009 rule 31).
    - Undeclared common control, once shown by evidence, is sanctionable under the ruleset.
 2. Each seat holds:
    - a **seat key**, which signs its records;
-   - a share of the group's **seat threshold key**, used only for inviter tags (JEP-0009
-     rule 25);
+   - a **tag key** (ML-KEM-1024), used only to check and release its share of inviter tags
+     (JEP-0009 rules 23e and 25);
    - a **seat agent**: software that runs the ruleset's adjudication and signs its outputs with
      the seat key.
-3. A seat agent MUST NOT hold the threshold share in a form it can use without a person's act at
-   that seat (JEP-0009 rule 26).
+3. A seat agent MUST NOT be able to release a tag share without a person's act at that seat
+   (JEP-0009 rule 26). The tag key answers `check` without one (JEP-0009 rule 23e), and SHOULD
+   be held in a hardware or process boundary that offers nothing else.
 
 ## Abuse reports
 
@@ -209,9 +210,10 @@ here is appended to the issuing nameserver's log (JEP-0009 rule 31).
       evidence.
 25. **Opening an inviter tag.** Only a judgement-track verdict, or an appeal verdict, whose
     outcome a human panel decided can authorise opening the tags of named invitees.
-    - Each seat's share is then released by a person at that seat, as a signed `share-release`
-      record.
-    - The tag opens at the seat threshold.
+    - Each seat's share and salt are then released by a person at that seat, as a signed
+      `share-release` record.
+    - The tag opens at the seat threshold: `t` released shares, each matching its logged
+      commitment, interpolate the inviter's DID.
 
 ## Server lists
 
