@@ -35,6 +35,15 @@
    priority under attack. Subjects earn standing by **publicly attestable activity**, servers and
    peers verify it automatically, and servers and nameservers carry standing too, graded on how
    truthfully they report.
+10. **Zones** (DJ, 22:38Z). A ruleset group sharing standing, data contracts and nameservers is a
+    zone of servers in mutual defence. Rule 47's per-server scope is relaxed inside one. The
+    zone's strength is what `high-sec`, `low-sec` and `null-sec` describe.
+11. **PQ invites.** Invite tokens must be post-quantum. RSA blind signatures are out.
+12. **No person-binding.** Rule 28 is cut.
+13. **Launch seeding** with the initial team and invitees, kept in check by seed decay, slowly
+    regrowing inviter budgets with liability for bad invitees, seeds from independent parties,
+    and graph-based farm detection whose results are published (DJ accepted all four, 22:39Z).
+    A farm server misleads only the zones that trust it, and does it in the open.
 
 JEP-0009 already carries 2 and 4 in full: event-code reports (rules 7–11), threshold net changes
 (12–13), time-gated accrual (17), and verifiable standing with fraud proofs (35–52). Decisions 3, 5
@@ -141,6 +150,8 @@ that wants to **contribute** standing, and too heavy for a hobby server that onl
   no nameserver. Verification costs a few signature checks.
 - The credential names the DID and its class, never the score. Showing the same DID to several
   servers links it across them, which is fine (decision 8). Nothing in it says who holds the DID.
+- Inside a zone, rule 47a makes one DID one subject on every server: the zone's nameservers draw
+  one `key_salt` per subject and share it with members under the data contract.
 - A server outside any group that accepts carried credentials under `H` gets `H`'s teeth without
   ever joining. Its own observations stay local (R2.4) until it chooses to report.
 
@@ -185,9 +196,22 @@ So a verifiable event needs a second bound, and this design proposes one: **a ve
 weighs by its counterparties.** Activity counts in proportion to the standing of the subjects on
 the other side of it (the readers, repliers and channel members who acted on it, on servers other
 than the subject's own). Activity that only unknown DIDs ever touched counts for nothing. That
-keeps rule 48 ("no standing from evidence a subject can manufacture cheaply") true. It needs one
-seed: a group's founding parties, or verdict-confirmed members, as the first counterparties.
-That is the open part.
+keeps rule 48 ("no standing from evidence a subject can manufacture cheaply") true.
+
+**Seeds (rule 22a)** give a new zone its first established subjects and counterparties: the
+founding team and the people they invite, listed in the founding data contract and logged as
+`seed` leaves. They are kept in check four ways (decision 13):
+- seeded evidence sits apart from earned evidence and decays at `lambda_seed`, gone within
+  months;
+- seeds come from at least `min_seed_parties` independent founding parties, at most
+  `max_seeds_per_party` each, and at most `max_seeds` over the zone's life;
+- invite budgets regrow slowly up to `invite_budget_cap`, and a bad invitee costs its inviter
+  once the tag is opened (rule 23);
+- zone nameservers run farm detection over reporters and contribution counts (rule 47b), and
+  publish per reporter how many subjects it helped establish. Flags go to a tribunal and never
+  into `f`. The invite graph is never analysed, because nobody holds it.
+
+Seeding is the founders' word. It binds only those who trust the zone.
 
 ### 3.5 What stays as JEP-0009 has it
 
@@ -214,7 +238,7 @@ later one waits for the earlier one to merge.
 | **S1** | `f` as a pure crate module: `jig-beta-v1` state, decay, caps, accrual, classes, fixed-point vectors | `jig-core/src/standing.rs` (new), `jig-spec/jep/vectors/0009/` | S0 merged |
 | **S2** | R2.3 `ack`: client shows the ruleset and signs; server keeps it; refuses a penalty without one | `jig-core/src/ruleset.rs`, `jig-client`, `jig-cli`, `jig-server/src/auth/` | — |
 | **S3** | Teeth: class-based per-DID rate multiplier and privilege gates, read from `consequences`; ruleset validity checks (no-profit ablation) | `jig-core/src/ruleset.rs`, `jig-server/src/auth/state.rs`, `jig-config` | S0 merged. Works on seeded records first, so it does not wait for S1 |
-| **S4** | R2.4 local standing: the server logs its own events (`good-standing-interval`, `quota-breach` from rate-limit refusals, `invalid-proof`), runs `f`, and serves it through `ReputationSource` in place of `local_member_age_secs` | `jig-server/src/auth/standing.rs` (new), `jig-pipeline/src/persist.rs` | S1, S2 |
+| **S4** | R2.4 local standing, with `seed` leaves: the server logs its own events (`good-standing-interval`, `quota-breach` from rate-limit refusals, `invalid-proof`), runs `f`, and serves it through `ReputationSource` in place of `local_member_age_secs` | `jig-server/src/auth/standing.rs` (new), `jig-pipeline/src/persist.rs` | S1, S2 |
 | **S5** | R3 at one nameserver: continual report intake with priority (rules 7–10, 3.4), checks on verifiable events, `f` over reports, signed net changes. Not authoritative until a threshold exists, so no server applies it yet | `jig-nameserver` | S1 |
 | **S6** | Carried standing credentials: issue at the nameserver, present in the handshake, verify at the server | `jig-nameserver`, `jig-pipeline/src/handshake.rs`, `jig-server/src/auth/` | S3, S5 |
 | **S7** | Key links in `f` (rule 38a) | `jig-core/src/standing.rs` | S1 |
@@ -229,12 +253,15 @@ changing the ruleset document again.
 
 ## 5. Questions for DJ
 
-1. **Counterparty weighting (3.4):** do verifiable events weigh by the standing of whoever acted
-   on them, and who are a new group's first counterparties?
+1. **Counterparty weighting (3.4):** should verifiable events weigh by the standing of whoever
+   acted on them? Seeds now supply the first counterparties.
 2. **Privileged actions (3.1):** is the list of seven the right starting set? `federate` and `run`
    are the two that most change what a tiny server is exposed to.
-3. **Rule 47's scope:** per-server, unpublished standing keys stop a DID from being linked across
-   servers, which decision 8 says is not the harm. Keep them, or make group-wide keys the default?
+3. **Zone descriptors:** how is a zone's strength measured to earn `high-sec`, `low-sec` or
+   `null-sec`? Rule 47a leaves this unspecified.
+
+**Pending elsewhere:** the post-quantum invite token scheme (rule 23). Until it is registered,
+invites are off and a zone's first members enter by seed.
 
 ## 6. Drift found while writing this
 
