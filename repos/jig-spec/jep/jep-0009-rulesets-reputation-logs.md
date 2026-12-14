@@ -199,31 +199,92 @@ Non-goals:
 
 ## Invites
 
-23. An established subject receives `invites_per_period` **invite tokens** per period from a group
-    nameserver.
-    - Each token is an RSA blind signature (RFC 9474, `RSABSSA-SHA384-PSS-Deterministic`) under
-      the group's invite key for the period.
-    - The issuing nameserver records only how many tokens it issued to each subject.
-    - Redemption is unlinkable to issuance.
-    - Once a rate-limited anonymous credential scheme (ARC or ACT) is published as an RFC, a
-      ruleset MAY name it instead.
-24. **Redemption.** A newcomer presents a token at registration or admission, together with an
-    **inviter tag**. The verifier MUST refuse a token already redeemed. The newcomer then:
+23. An established subject receives `invites_per_period` **invite tokens** per period from the
+    group's nameservers.
+    - **The budget regrows slowly.** Unused tokens carry over up to `invite_budget_cap` and no
+      further, so an inviter cannot save up a swarm.
+    - **Bad invitees cost the inviter.** A penalty applied to an invitee within
+      `invite_liability_epochs` of redemption is evidence against its inviter once the tag is
+      opened (rule 26), and costs the inviter its budget.
+    - **Invites are post-quantum.** A forged token is a free invite past every bound below, and an
+      opened tag names an inviter. A token scheme's budget, unlinkability and tag (rule 25) MUST
+      each rest only on assumptions no known quantum algorithm breaks. A scheme that relies on
+      factoring or discrete logarithms for any of them MUST NOT be registered: RSA blind
+      signatures (RFC 9474), the Privacy Pass VOPRF, and ARC and ACT as drafted are excluded.
+    - `parameters.invites` names the `scheme` and holds `invite_min_set` (rule 23c; reference 32)
+      beside the budget parameters. The registered scheme is `jig-invite-tree-v1` (rules
+      23a–23e). Another is registered by amendment to this JEP.
+    - Any scheme MUST give: at most one redemption per issued token; redemption unlinkable to
+      issuance, even by the issuer and the redeeming server together, beyond the period's
+      anonymity set; a nullifier that makes a second redemption detectable anywhere in the group;
+      and a tag under rule 25.
+    - A group's first members enter by seed (rule 22a), not by invite.
+    - Design record: [`docs/superpowers/specs/2026-12-14-pq-invites-design.md`](../../../docs/superpowers/specs/2026-12-14-pq-invites-design.md).
+23a. **Token secret (`jig-invite-tree-v1`).** The inviter's client draws `k` and `ρ`, 32 random
+    bytes each, and computes:
+    - `d`, the inviter DID's 34-byte identifier (JEP-0013 section 2.1);
+    - shares `s_1..s_m` of `d`, `t`-of-`m` Shamir byte-wise over GF(2^8), where `m` is the
+      group's seat count, `t` its seat threshold (JEP-0010), and seat `i` holds the point `x = i`;
+    - for each seat, a 32-byte random salt `σ_i` and `c_i = Hz("jig-invite-share-v1", i, s_i, σ_i)`;
+    - the leaf `L = Hz("jig-invite-leaf-v1", w, k, ρ, d, c_1, …, c_m)` for period `w`.
+
+    `Hz(label, fields…)` is SHA-256 over `SHA-256(label)` followed by the fields, each fixed-length
+    and big-endian. The proof system is the Ligero-based Longfellow ZK scheme (CFRG draft
+    `draft-irtf-cfrg-longfellow`), with no trusted setup and no assumption beyond SHA-256.
+23b. **Issuance.** The inviter sends a signed `invite-request {v, period, leaf: L, proof}`. The
+    proof shows knowledge of `k`, `ρ` and `c_1..c_m` such that `L` is a leaf for `period` whose
+    `d` is the requester's DID.
+    - A group nameserver MUST check that the requester is established at the period's first
+      epoch, that the proof verifies, and that it has not already issued the requester its budget.
+    - It logs `invite-issue {v, period, leaf: L, subject_commit}` (rule 32) and returns an
+      inclusion receipt (rule 45). It learns nothing about `L` beyond the requester.
+23c. **Period root.** When a period closes, the group's nameservers sign an
+    `invite-root {v, ruleset, period, members: [{nameserver, checkpoint}], count, root}`, an RFC
+    6962 Merkle root over the period's `invite-issue` leaves from every group nameserver, ordered
+    by nameserver DID and then log position. It counts at `witness_threshold` cosignatures.
+    - Leaves past a subject's budget across the group are left out of the root, and are evidence
+      against the nameservers that issued them.
+    - If `count` is below `invite_min_set`, the period does not open for redemption. Its leaves
+      carry into the next period's root, and still count against the period they were issued in.
+    - A token redeems only against the cosigned root of a closed period.
+23d. **Redemption package.** For one invitee DID `e`, the inviter's client builds
+    `{v, period, root, nullifier, invitee: e, shares: [c_i], seal: [ct_i], proof}`:
+    - `nullifier = Hz("jig-invite-nullifier-v1", k)`;
+    - `ct_i` is an ML-KEM-1024 encapsulation to seat `i`'s **tag key**, and AES-256-GCM of
+      `(s_i, σ_i)` under the encapsulated key, with associated data `(nullifier, i, c_i, e)`;
+    - the proof shows knowledge of `k`, `ρ`, `d`, the shares, the salts and a Merkle path such
+      that the leaf they rebuild is under `root`, `nullifier` is `k`'s, every `c_i` commits to
+      `s_i`, and the shares lie on one polynomial of degree below `t` whose constant term is `d`.
+      `e` and `nullifier` are public inputs, so the package redeems for `e` alone.
+23e. **Seat check.** The redeeming server sends `(nullifier, e, i, c_i, ct_i)` to each seat.
+    - A seat's tag key is held behind a boundary that offers only two operations: `check`, which
+      returns a signed `tag-check {v, nullifier, seat, ok}`, with `ok` true when `ct_i` opens and
+      matches `c_i`, and never returns the share; and `release`, which runs only on a person's
+      signed `share-release` (JEP-0010 rule 25).
+    - The redemption proceeds at `t` checks that are `ok`. With fewer, it is refused. No
+      nullifier is logged, so the token stays unspent.
+24. **Redemption.** A newcomer presents a redemption package (rule 23d) at registration or
+    admission. The verifier MUST check the root, the proof and `t` seat checks, and MUST refuse a
+    nullifier already in a group nameserver's log at its latest cosigned checkpoint. It submits
+    the nullifier to a group nameserver, which logs `invite-nullifier {v, period, nullifier}`.
+    The newcomer then:
     - enters the invited pool (JEP-0008 rule 21);
     - starts with `invite_start` positive evidence;
     - is reported `invite-redeemed` by the redeeming server.
-25. **The inviter tag** is the inviter's DID, encrypted to the group's **seat threshold key**
-    (JEP-0010), with a proof that it encrypts a DID that was issued a token for this period.
-    - The tag is bound to the token by the token's message.
-    - Nobody can read a tag without the seat threshold.
-    - The verifiable-encryption and threshold-decryption scheme is registered by amendment to this
-      JEP, and R7 selects it. Until a scheme is registered, invites carry no tag, and a ruleset
-      that allows invites MUST set `invites_per_period` low enough to be its only accountability.
+
+    If one nullifier is logged twice in the group, the redemption logged later is void.
+25. **The inviter tag** is the redemption's shares `c_i` and seals `ct_i` (rule 23d), checked at
+    redemption (rule 23e).
+    - Fewer than `t` shares reveal nothing about the inviter. The proof binds the shares to the
+      DID that requested the token, so an inviter cannot name someone else.
+    - A group whose seats belong to fewer than two operators has no tag in practice. Its ruleset
+      MUST set `invites_per_period` low enough to be its only accountability.
 26. **Opening a tag** requires a tribunal verdict that a person confirmed (JEP-0010). Each seat
-    releases its decryption share only by a person's act at that seat, and the release is
-    logged.
+    releases its share and salt only by a person's act at that seat, and the release is logged.
+    Anyone checks a released share against its `c_i`, and `t` of them interpolate the inviter's
+    DID.
     - No automated verdict or provisional measure can open a tag.
-    - A seat agent MUST NOT hold a decryption share it can use alone.
+    - A seat agent MUST NOT be able to release a share without a person's act at that seat.
     - An opened tag identifies the inviter, who takes the ruleset's inviter penalty and loses its
       budget.
 27. **Linked vouching** (soul validation) is OPTIONAL. A ruleset that uses it MUST declare it in
@@ -251,7 +312,7 @@ Non-goals:
 31. **Nameserver logs.** A nameserver MUST log:
     - every attestation, rotation statement and suffix delegation it signs (JEP-0004);
     - every net change it signs (rule 13);
-    - every invite-key rotation;
+    - every `invite-issue`, `invite-root` and `invite-nullifier` record it signs (rules 23b–24);
     - JEP-0010's records.
 32. **Personal data.** A leaf about a user subject carries
     `subject_commit = H(("domain", "jig-log-subject-v1"), ("salt", salt), ("did", did))` instead
@@ -561,8 +622,15 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
   bounded: by the supply of established keys, and by the first verdict.
 - **A patient attacker.** It can age many identities at once, bounded by rule 17 and by needing
   servers other than its own to report them.
-- **Before a tag scheme is registered** (rule 25), inviters cannot be identified, and the budget
-  is the only bound.
+- **Invites before tags work.** In a group whose seats have fewer than two operators, inviters
+  cannot be identified, and the budget is the only bound (rule 25).
+- **The seat boundary.** A seat's tag key is online for `check` (rule 23e). Accountability rests
+  on that boundary refusing `release` without a person. `t` compromised boundaries open every tag.
+- **Small anonymity sets.** Redemption is unlinkable only within the period's set, at least
+  `invite_min_set` leaves (rule 23c). Early periods will be small.
+- **Invite proofs are young cryptography.** `jig-invite-tree-v1` rests on SHA-256 and a
+  hash-based proof system with no PQ-specific analysis of its own. SHA-256 is below the
+  Category 5 the rest of jig uses (JEP-0013); the scheme id lets a successor change the hash.
 - **Omission of what a log never received.** A leaf nobody handed the owner, and that the owner
   never signed for, cannot be proven missing (rule 45).
 - **An unwitnessed log** sets its own epoch time (rule 36). Standing computed there is the
@@ -606,7 +674,8 @@ To be added with each milestone:
   `standing_root`;
 - one fraud proof of each kind in rule 44, each with the checkpoint it is against;
 - a checkpoint, a cosignature, and an inclusion and a consistency proof;
-- an invite token issuance and redemption.
+- `jig-invite-tree-v1`: an `invite-request`, its `invite-issue`, a period's `invite-root`, a
+  redemption package with its seat checks, a refused double redemption, and an opened tag.
 
 # Rejected Alternatives
 
@@ -617,6 +686,13 @@ To be added with each milestone:
   once (D21).
 - **Social-graph Sybil defences (SybilLimit and similar) as protocol mechanisms.** They depend on
   fast mixing that later measurements dispute, and the graph links identities.
+- **RSA blind-signature tokens (RFC 9474), Privacy Pass VOPRF, ARC and ACT.** None is
+  post-quantum. A quantum adversary mints unlimited tokens, and a discrete-log tag opens to it.
+- **Lattice blind signatures and lattice anonymous credentials, for now.** Candidate schemes are
+  4.7 KB to 47 KB and months to a few years old, with no standard and no audited
+  implementation. A blind signature also hides issuance from audit, and its tag would still need
+  lattice verifiable encryption to a threshold key, which has no standard either. A lattice
+  credential is the likely successor scheme, registered by amendment once one matures.
 - **A nameserver that sees both inviter and invitee.** It would hold the group's invite graph. The
   threshold tag gives the same accountability with nobody holding the graph.
 - **The prototype's hourly Merkle roots over JSON.** They have no inclusion or consistency proofs.
