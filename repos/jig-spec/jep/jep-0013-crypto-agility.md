@@ -455,12 +455,38 @@ surviving sibling posts its `key-update` to:
 A sibling device that survives holds the live list and posts there as well. A party none
 of these reach holds a stale view: the residual risk of section 2.3, item 5.
 
-**Cutting a stolen device out of encrypted channels.** A device that survives removes,
-from every group it is in, each leaf of its own DID that it did not make (section 4.3). It
-does so at once, before any other member hears of the loss. Every member may also remove
-leaves certified under a revoked delegation. From the epoch after the removal commit, MLS
-post-compromise security shuts the stolen device out of new messages. What it already
-decrypted stays read.
+**Cutting a stolen device out of encrypted channels.** Before a revocation, a stolen device
+and its siblings hold the same operational key, so no member, sibling or not, can tell
+them apart. Removing a leaf of one's own DID therefore needs authority the thief does not
+have (section 4.3, "Own leaves"): a delegation that revokes the one the leaf is certified
+under. Once the root device (or, if the root device was lost, the kit) has signed one:
+
+1. a device holding the new operational key removes, from every group it is in, each leaf
+   of its DID still certified under the revoked delegation, and recertifies its own;
+2. every other member may remove leaves certified under a revoked delegation too, so a
+   group the holder's devices are not in is cleaned up by whoever hears of it first.
+
+From the epoch after the removal commit, MLS post-compromise security shuts the stolen
+device out of new messages. What it already decrypted stays read.
+
+**The race.** A thief who acts first can do what the holder can do with the same keys:
+
+- with a stolen sibling, nothing beyond reading and writing as the DID until the revocation,
+  since it holds no delegation newer than its own leaves;
+- with the stolen root device, revoke the shared key and evict the holder's leaves under a
+  delegation of its own.
+
+The order is settled by the root, not by who commits first. A leaf, and a removal of a
+leaf of one's own DID, carry the authority of the delegation that certifies them: a
+delegation under a higher root sequence outranks one under a lower root, and within one
+root a delegation outranks every delegation it revokes. The kit's rotation, marked
+`compromised`, voids every delegation of the stolen root that `keep` does not list, the
+thief's included. Members then remove the thief's leaves as certified under a revoked
+delegation, and the holder's devices rejoin by external commit with leaves under the new
+root. MLS cannot undo commits already made: the thief keeps what it read between its
+first commit and its removal, and the holder's devices miss the messages of that window.
+A holder whose root device was stolen SHOULD therefore rotate with the kit before anything
+else.
 
 **Retiring a DID.** A holder may end a DID instead of rotating it: after a theft they cannot
 contain, or to ablate it cleanly. A **retirement** is a COSE_Sign1 with domain
@@ -656,9 +682,10 @@ delegation and the DID's root before accepting a leaf.
   another by its leaf key.
 - **What members learn.** A group's members see how many leaves a DID has in that group,
   and nothing else. No list of devices exists outside groups.
-- **Own leaves.** Any member MAY commit leaves certified by its own DID and remove its own
-  DID's leaves, including leaves of its DID that another device made, which is how a
-  surviving device cuts a stolen sibling out (section 2.5); roles still govern adding and removing other DIDs. A device that recovered
+- **Own leaves.** Any member MAY commit leaves certified by its own DID and remove leaves it
+  made itself. It MAY remove a leaf of its DID that another device made only under a
+  delegation that outranks the one that leaf is certified under (section 2.5, "The race"),
+  and a member MUST refuse such a removal otherwise; roles still govern adding and removing other DIDs. A device that recovered
   (section 2.5) rejoins by an external commit that removes its DID's stale leaf in the
   same commit.
 - **After a revocation.** Each device updates its leaves under the new operational key.
