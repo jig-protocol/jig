@@ -718,7 +718,8 @@ enum KeysAction {
         out: std::path::PathBuf,
     },
     /// Restore an identity from a recovery kit into ~/.jig/keys, opened with
-    /// the kit's passphrase (JIG_KEY_KIT_PASSPHRASE, else asked).
+    /// the kit's passphrase (JIG_KEY_KIT_PASSPHRASE, else asked). This
+    /// restores; it does not add a device: one machine per identity in 0.2.
     Import {
         /// The kit file.
         kit: std::path::PathBuf,

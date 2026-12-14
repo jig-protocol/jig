@@ -164,3 +164,33 @@ fn init_with_no_way_to_seal_exits_78_and_writes_no_key() {
     let left = std::fs::read_dir(&keys).map(|d| d.count()).unwrap_or(0);
     assert_eq!(left, 0, "no key file may be left behind");
 }
+
+/// Without a terminal, `jig init` asks nothing, writes no recovery kit, and
+/// says how to make one.
+#[test]
+fn init_without_a_terminal_writes_no_kit_and_says_how() {
+    let tmp = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_jig"))
+        .env("JIG_KEYCHAIN", "none")
+        .env("JIG_KEY_UNLOCK", "env:JIG_TEST_KEY_SECRET")
+        .env(
+            "JIG_TEST_KEY_SECRET",
+            "jig cli tests: a fixed, public secret",
+        )
+        .args(["init", "dj"])
+        .env("HOME", tmp.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("no recovery kit") && stderr.contains("jig keys export --out"),
+        "init names the export command: {stderr}"
+    );
+    let kits: Vec<_> = std::fs::read_dir(tmp.path().join(".jig"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".kit.jigkey"))
+        .collect();
+    assert!(kits.is_empty(), "no kit is written without a terminal");
+}

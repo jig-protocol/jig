@@ -327,6 +327,10 @@ fn a_recovery_kit_exports_and_imports_to_the_same_did() {
     assert!(!ok);
     let (ok, out, err) = jig(second.path(), &["keys", "import", kit_arg], &[kit_pass]);
     assert!(ok && out.trim() == did, "{err}");
+    assert!(
+        err.contains("it does not add a device"),
+        "import says it restores, not pairs: {err}"
+    );
     let (ok, out, err) = jig(
         second.path(),
         &["keys", "protect"],
