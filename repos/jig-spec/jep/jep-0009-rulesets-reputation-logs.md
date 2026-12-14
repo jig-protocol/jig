@@ -186,12 +186,48 @@ Non-goals:
     - established subjects are members;
     - subjects admitted on an invite (rule 23) are invited until established;
     - everyone else is a stranger.
-20. **Reputation as a protocol input (OP-10).** From R3, a score that is authoritative under a
-    declared and acknowledged ruleset is a protocol input, for pool membership and effort
-    scaling (JEP-0008 rules 21 and 28) only.
+20. **Reputation as a protocol input (OP-10).** From R3, standing that is authoritative under a
+    declared and acknowledged ruleset is a protocol input for four things, and no others:
+    - **pools and rates:** pool membership (JEP-0008 rule 21) and the subject's per-DID rate
+      (rule 20b);
+    - **effort:** effort scaling (JEP-0008 rule 28);
+    - **privileges:** which privileged actions the subject may take (rule 20c);
+    - **access:** whether the server admits the subject at all.
+
+    Each reads the subject's standing class (rule 20a), never its score. Standing gates nothing
+    unless something reads it, so a server that declares a ruleset MUST apply all four as its
+    `consequences` table declares (rule 50).
     - Raw scores an operator seeded stay local policy.
     - The handshake's `reputation` field (JEP-0002) carries the server's own authoritative
       standing under its declared ruleset, with the log checkpoint it was read from.
+20a. **Standing classes.** `f` outputs one class per subject beside its score:
+    - `unknown`: no state in `R` (rule 21);
+    - `penalised`: a negative score, or a `pinned` penalty whose term has not ended;
+    - `invited`: admitted on an invite (rule 24) and not yet established;
+    - `aged`: a member by aged proof (rule 49);
+    - `established`: rule 41.
+
+    The classes are checked in this order, and the first that holds is the class. A gate reads
+    the class alone, so a server learns no finer number about anyone who crosses it, and a client
+    can tell its holder in plain words where it stands.
+20b. **Rates.** The `consequences` table gives each class a `rate`, in parts per million of the
+    server's per-DID rate. `established` is at 10⁶ or above, and every other class at or below it.
+20c. **Privileges.** The `consequences` table gives each class the privileged actions it may
+    take. The protocol names `create-channel`, `add-member`, `invite` (rule 23), `federate`
+    (a `dial`, JEP-0008 rule 29), `register` (a further name at a nameserver), `run` (a block
+    submitted for execution) and `large-object` (above the server's stranger object size). A
+    ruleset MAY add `x-` actions. An action the table does not grant a class is refused to it.
+20d. **What a penalty can cost.** Ablation sheds standing both ways: a holder who drops a key
+    drops its penalties, and everything it earned with them. A holder can always drop a
+    `penalised` key and mint an `unknown` one, paying the **re-entry price** again: admission
+    proof of work, the stranger pool, and the accrual clock from zero. So:
+    - a penalty costs a key at most its earned standing plus the re-entry price. Making
+      `penalised` worse than `unknown` by more than that buys nothing, because the holder
+      ablates;
+    - the re-entry price is the whole penalty for a key that earned nothing. A ruleset MUST give
+      `unknown` no more than `aged` or `invited`, and neither of those more than `established`,
+      in every column (pool, rate, effort, privileges, join role), and SHOULD keep `unknown` low enough
+      that the re-entry price is real. A ruleset document that breaks the MUST is invalid.
 21. A subject with no score is unknown. No floor applies to an unknown subject (JEP-0008 rule 22).
 22. **`--anon` forecloses reputation.** A server MUST NOT report, score or retain standing for an
     `--anon` session key. It is a stranger for its whole session. An `--anon` key can neither
@@ -330,7 +366,20 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
     - `uw-result` aggregates (JEP-0016 rules 20a and 29);
     - `admit-proof`: `{v, subject_commit, proof: CID, effort}`, logged when a server accepts a
       subject's admission proof of work (JEP-0008 rule 21; rule 49);
-    - `fraud-proof` (rule 44).
+    - `fraud-proof` (rule 44);
+    - `key-link` (JEP-0012), as rule 38a says.
+38a. **Key links carry state.** When a `key-link` leaf from `old` to `new` is in the epoch log, and
+    both subjects' `ack`s for `H` are in it before the link:
+    - `f` moves `old`'s whole state (`r`, `s`, `pinned`, `first_epoch` and `last_epoch`) to `new`,
+      adding it to any state `new` already has, and closes `old`. A later leaf about `old` is
+      applied to `new`;
+    - a **fork** (two links with the same `old` and different `new`, JEP-0012) moves no positive
+      evidence. `old`'s `s` and `pinned` are added to every `new` the fork names, so a stolen key
+      cannot be split to duplicate standing or shed a penalty;
+    - a link is posted to a group's log only by its holder. Posting it discloses to the group
+      that the two DIDs have one holder, which rule 8 forbids anyone else to state.
+
+    A link is the only way standing moves between DIDs. Without one, a new DID is `unknown`.
 39. **State.** For each subject, `R` holds
     `{r, s, first_epoch, last_epoch, pinned: [{amount, until_epoch}], applied}`:
     - `r` and `s` are the fixed-point evidence of rule 40;
@@ -509,13 +558,14 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
     newcomers who are members by aged proof. Operator `records` stay local policy, outside `R`. A
     server MAY treat a recorded DID as a member. That membership is not part of `R` and is never a
     protocol input (rule 20).
-50. **Consequences are local.** `f` outputs the score and whether the subject is established,
-    and nothing else. What a server does with them is local policy (JEP-0014 rule 9):
-    floors, the effort multiplier within JEP-0008 rule 28's bounds, join roles.
-    - The ruleset's `consequences` table is a declared recommendation, shown to the subject
-      before its `ack` (rule 5).
-    - A server that enforces something other than what it declared has evidence against itself
-      (rule 4; OP-02). That is not a fraud proof against `R`.
+50. **Consequences are declared minimums.** `f` outputs the score and the class (rule 20a), and
+    nothing else. The ruleset's `consequences` table says, per class, what the four inputs of
+    rule 20 give: pool, rate, effort, privileges and join role (JEP-0014 rule 9).
+    - The table is shown to the subject before its `ack` (rule 5).
+    - A server MUST give each class no more than the table allows it. It MAY be stricter, for
+      example by refusing `unknown` outright, and its declaration says so.
+    - A server that enforces something laxer than, or different from, what it declared has
+      evidence against itself (rule 4; OP-02). That is not a fraud proof against `R`.
     - Only "the score of this subject under ruleset `H` at epoch `N`" is verifiable.
 51. **Servers' standing.** A server's standing is `R` about the server's DID under each
     observer's own ruleset, computed from the events and fraud proofs in that observer's epoch
@@ -570,6 +620,10 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
 - **A late witness.** When a checkpoint has exactly `witness_threshold` cosignatures, the latest
   of them sets its epoch time, so one late witness can delay an epoch's close (rule 36). That only
   slows accrual. It cannot speed it.
+- **Shallow penalties.** A holder can always ablate a penalised key, so a penalty costs at most
+  the standing it sheds plus the re-entry price (rule 20d). Against a key that earned nothing,
+  the re-entry price is the only deterrent, and it is only as high as the ruleset keeps
+  `unknown` low.
 - **Verdict correctness** is not checked by `f` (rule 46). It is the tribunal's, until verdicts
   carry zero-knowledge proofs.
 
@@ -593,7 +647,9 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
 # Reference Implementation
 
 None yet. Milestones R2 (rules 3–6, and R2.1's rules 35–52), R3 (rules 7–22), R4 (rules 29–34)
-and R7 (rules 23–28).
+and R7 (rules 23–28). The build order for rules 20–20d and 38a, and proposals still open
+(carried standing credentials, a new group's first reporters), are in
+[`docs/superpowers/specs/2026-12-14-nameserver-standing-design.md`](../../../docs/superpowers/specs/2026-12-14-nameserver-standing-design.md).
 
 # Test Vectors
 
