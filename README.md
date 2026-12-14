@@ -64,7 +64,8 @@ loopback and private tailnets.
   (bans, floors and rate limits still apply).
   Channel ops (`POST /api/v1/channels*`) run the same gates and need no `[debug]` flag.
 - **No graphical client.** Riverdance, the unfinished GUI, is not in this repository.
-  Its licence is undecided, and it is not a working client. The terminal client is
+  It will be licensed under the Business Source License 1.1 (decided; no licence is
+  granted until its `LICENSE` file is committed), and it is not a working client. The terminal client is
   `jig chat`.
 - Network-level access control — a tailnet, a firewall — is still the recommended outer
   layer, because the gates above are new and nothing sits in front of them. It is no
@@ -291,7 +292,9 @@ One deliberate exception:
 | --- | --- | --- |
 | [`repos/jig-spec/`](repos/jig-spec/) | CC-BY-4.0 | The written specification, not code. Attribution only, no share-alike, so implementation guides and second implementations can reuse the text freely. |
 
-Riverdance, the unfinished GUI, is not part of this repository. Its licence is undecided.
+Riverdance, the unfinished GUI, is not part of this repository. It will be licensed under
+the Business Source License 1.1, converting to MIT OR Apache-2.0 after four years; no licence
+is granted until its `LICENSE` file is committed.
 
 ### Contribution
 
