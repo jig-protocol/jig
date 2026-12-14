@@ -132,7 +132,7 @@ Rules:
    refuse the object if not. An algorithm field is never a reason to try another algorithm.
 2. **An unregistered or `refused` algorithm is refused** (fail closed). `ed25519` keeps its
    code so that a `z` DID or an `alg` of 1 is refused by name, not by accident.
-3. **A role is enforced.** A root key signs only delegations and root rotations. An
+3. **A role is enforced.** A root key signs only delegations, root rotations and retirements. An
    operational key signs everything else and never a delegation.
 4. **Strict verification.** Every verification is the algorithm's strict form, including
    the FIPS 204 bound checks on the hint and on the norm of the signature. A signature has
@@ -230,13 +230,21 @@ parties a DID acts with"), not because any log tracks the DID.
 
 **Pre-rotation.** Each root key commits to its successor, as in pre-rotation schemes
 (KERI is the best-known). `next` is `BLAKE3-256("jig-next-root-v1" || alg' || root_pk')`
-for the next root key. A **root rotation** is a COSE_Sign1 with domain `jig-root-rotation-v1`.
-It is signed by the current root, carries the next root's public key and algorithm,
-which MUST hash to the current `next`, and carries a new `next` for the key after that.
-It also carries `compromised`, a boolean that says whether the holder considers the root it
-supersedes stolen, and `keep`, a list of delegation hashes signed by that root that stay
-valid when `compromised` is true (item 3 below). `keep` MUST be empty when `compromised` is
-false.
+for the next root key. A **root rotation** is a COSE_Sign1 with domain `jig-root-rotation-v1`,
+**signed by the next root key it reveals**, not by the root it supersedes, as in KERI. It
+carries:
+
+- the DID and the sequence number N + 1 of the root it makes current;
+- the revealed root's public key and algorithm, which MUST hash to the `next` of root N;
+- a new `next`, committing to the key after that, which the holder generates before
+  signing;
+- `keep`, a list of hashes of delegations signed by root N that stay valid (item 1 below);
+- `compromised`, a boolean that says whether the holder considers root N stolen, and,
+  when it is true, an optional `compromised_since`: a group time before which delegations
+  of root N that a witnessed checkpoint includes stay valid (item 2 below).
+
+Because the rotation needs only the kit's key, a holder who has lost the root device can
+still rotate, and a thief who holds only the current root cannot.
 
 The point is that a stolen current root key cannot rotate the identity to an attacker's key:
 the attacker would also need the next key, which the holder keeps offline, in the recovery
@@ -273,34 +281,41 @@ already shares that DID with, and to no one else:
 
 Each forward travels an edge that already exists because of the DID's own activity, so
 relaying reaches the parties the DID acts with without anyone holding a list of them. A
-party that already holds a `key-update` does not forward it again.
+party tracks delivery per edge: it retries each forward until that peer acknowledges the
+`key-update`, and it never forwards a `key-update` to a peer that has already acknowledged
+it, so relaying ends.
 
 Verifiers then apply these rules:
 
 1. **Sequence numbers only go up.** A verifier keeps, for each DID it has accepted anything
    from, the newest root state it holds. Once it holds rotation N, it refuses every rotation
    that does not extend the chain it holds. A delegation signed by an earlier root k < N is
-   accepted only if it is included in a witnessed checkpoint whose group time is earlier
+   accepted only if rotation k + 1 lists it in `keep`, or, when that rotation is not marked
+   compromised, if it is included in a witnessed checkpoint whose group time is earlier
    than the group time of the first witnessed checkpoint, of a log the verifier holds, that
-   includes rotation k + 1. Every other delegation from a superseded root is refused.
+   includes rotation k + 1. Every other delegation from a superseded root is refused. A
+   holder therefore lists its current delegations in `keep` at every rotation, so that an
+   ordinary rotation leaves its operational key working, and a stranger with a stale view
+   cannot slip in a delegation from the old root.
 2. **Rotation does not revoke, unless it says so.** A delegation that passes item 1 stays
    valid after later rotations, and so do the objects that name it, until a delegation
    revokes its key (section 2.2). A rotation MAY mark the root it supersedes as compromised.
-   Every delegation signed by that root is then revoked, except those the rotation lists by
-   hash in `keep`. Objects signed under a delegation so revoked are refused, whatever
-   evidence of time they carry; the evidence rule of section 2.2 does not apply to them. A
-   holder who leaves a legitimate delegation out of `keep` loses the objects signed under
-   it. A holder who rotates because a root was stolen marks it compromised, and does not
-   have to find each delegation the thief signed.
+   Every delegation signed by that root is then revoked, except those listed in `keep` and,
+   when `compromised_since` is set, those a witnessed checkpoint included before that group
+   time. Objects signed under a delegation so revoked are refused, whatever evidence of time
+   they carry; the evidence rule of section 2.2 does not apply to them. A holder who rotates
+   because a root was stolen marks it compromised, and does not have to find each
+   delegation the thief signed: `compromised_since`, set to when the holder last had the
+   device, keeps its own earlier delegations without naming them.
 3. **Servers enforce what they have seen.** A server that holds rotation N for a DID MUST
    refuse, at `ingest` and at authentication, any new object or request under a delegation
    from a root below N that item 1 does not accept, and MUST attach the newest rotation it
    holds when it serves that DID's objects. A rotation posted to a channel therefore stops
    the old root there for every member, whatever each member's client has seen.
 4. **Standing moves only on current state.** A change of standing (a role, an alias
-   binding, a sequencer, a key link, an admission) authorised under a delegation the
-   verifier has not seen before MUST be checked against the newest root state the verifier
-   can obtain from the parties it shares with that DID: the channel's chain, the
+   binding, a sequencer, a key link, an admission) MUST be checked against the newest root
+   state the verifier can obtain from the parties it shares with that DID, whether or not
+   the verifier has seen and cached the delegation that authorises it: the channel's chain, the
    nameserver's attestation, the server's stored rotations. A delegation the verifier
    cannot so check is good for display only and MUST NOT authorise a change of state.
 5. **Residual risk.** A verifier the holder never told, and that shares no channel, server
@@ -329,7 +344,8 @@ cost. In favour:
   replaced without a new identity, without a key link, and without every contact re-pinning.
 - A lattice break leaves identities intact. Holders sign new delegations to whatever
   replaces ML-DSA, under a root whose security does not depend on lattices.
-- The next root lives offline, in the recovery kit, used only to rotate.
+- The next root lives offline, in the recovery kit, used only to rotate or to retire the
+  DID (section 2.5).
 
 Against:
 - **Size.** A 29,792-byte signature on every delegation, and 32.5 KB to fetch per
@@ -388,7 +404,8 @@ Keys live on the holder's devices and in the holder's recovery kit, never on a s
 1. generates root 0, the next root key, and an operational key, and computes the DID
    (section 2.1);
 2. keeps root 0 and the operational key on this device, the **root device**;
-3. offers to write the **recovery kit**: the next root's private key and the DID, sealed
+3. offers to write the **recovery kit**: the next root's private key, the DID and the hash
+   of the current delegation, sealed
    under a passphrase of the kit's own (Argon2id at full strength), to be kept off the
    device. Once the kit is written and opened again to check it, the client deletes the
    next root key from the device. The next root key MUST NOT stay on the same device as the
@@ -401,14 +418,19 @@ Keys live on the holder's devices and in the holder's recovery kit, never on a s
 **Pairing a device.** Pairing copies the operational key; it creates no delegation, so no
 verifier can tell that a device was added.
 
-1. The new device shows a one-time ML-KEM-1024 encapsulation key, as text or a QR code.
+1. The new device generates its long-term ML-KEM-1024 key (below) and shows its
+   encapsulation key, as text or a QR code.
 2. A device holding the operational key encapsulates to it and sends, sealed under the
    shared secret with AES-256-GCM: the operational key, its delegation with the rotations
-   behind it, and the paired device list (below). The user moves it over any channel, a
-   server mailbox included.
+   behind it, and the sibling list (below). The user moves it over any channel, a server
+   mailbox included.
 3. Both screens show a short authentication string derived from the KEM transcript, and
-   the user confirms that they match.
-4. The new device seals what it received under its own slots. No server learns that a
+   the user confirms that they match. Confirming on the existing device adds the new
+   device's encapsulation key to the sibling list.
+4. The existing device sends the updated sibling list to every other sibling, sealed to
+   each sibling's own key and signed with the operational key. A sibling accepts a list
+   only so signed.
+5. The new device seals what it received under its own slots. No server learns that a
    pairing happened.
 
 The shared operational key never signs as an MLS leaf. RFC 9420 section 7.3 requires every
@@ -430,13 +452,22 @@ MLS leaves (section 4.3).
 
 **Losing the root device.** From any device, or a new one, the holder opens the kit and:
 
-1. signs root rotation N + 1 with the kit's key, marked `compromised`, listing in `keep`
-   the delegations the holder made under root N, so the objects they signed stay valid
-   under the evidence rule of section 2.2 while a thief's delegations die with the root;
-2. signs, as root N + 1, a new delegation that revokes the old operational key;
-3. generates a new next root key and writes a new kit. The old kit now holds the current
+1. generates the root key that will follow, and its `next` commitment;
+2. signs root rotation N + 1 with the kit's key, carrying that `next`, marked
+   `compromised`, with `keep` listing the delegation hash the kit recorded (and any other
+   the holder can still vouch for, such as one a surviving sibling holds), and
+   `compromised_since` set to when the holder last had the device. The holder's own
+   delegations survive through `keep` and `compromised_since`, while a thief's, made after
+   the theft, die with the root;
+3. signs, as root N + 1, a new delegation that revokes the old operational key;
+4. writes a new kit for the key generated in step 1. The old kit now holds the current
    root: the client says so and asks the holder to destroy it;
-4. posts a `key-update`, and pushes the new operational key to the remaining siblings.
+5. posts a `key-update`, and pushes the new operational key to the remaining siblings.
+
+The kit records the delegation current when it was written. The client writes a new kit,
+or updates the recorded hash, whenever it makes a new delegation; `compromised_since`
+covers a delegation the kit missed if a witnessed checkpoint included it before the
+theft.
 
 The device that recovered is the root device from then on.
 
@@ -491,18 +522,24 @@ else.
 **Retiring a DID.** A holder may end a DID instead of rotating it: after a theft they cannot
 contain, or to ablate it cleanly. A **retirement** is a COSE_Sign1 with domain
 `jig-root-retire-v1`, signed by the *next* root key from the kit and carrying that key,
-which MUST hash to the current `next`. It names the DID and nothing else, and it is final:
-nothing a DID signs is accepted after its retirement, whatever its delegation or root. It
-travels as a `key-update`, with the same relay. On receiving one:
+which MUST hash to the current `next`. Its payload is the DID, `compromised` (a boolean),
+and, when `compromised` is true, an optional `compromised_since` (a group time), with the
+same meanings as in a root rotation (section 2.3). It is final: nothing a DID signs is
+accepted after its retirement, whatever its delegation or root. It travels as a
+`key-update`, with the same relay. On receiving one:
 
 - a server refuses every new object and request by the DID, removes its key packages from
   custody, and removes its leaves and memberships as for a member who left (JEP-0017);
 - a nameserver deletes the DID's alias bindings and serves the retirement in their place
   until the aliases' `valid_until`, so that resolvers holding a pin learn why the name
   stopped resolving;
-- objects the DID signed before the retirement stay valid under the evidence rule of
-  section 2.2, unless the holder retires with `compromised` set, in which case they are
-  refused as for a compromised root.
+- an object the DID signed stays valid only if a server receipt or `ingest` record for it
+  is included in a witnessed checkpoint whose group time is earlier than that of the
+  first witnessed checkpoint, of a log the verifier holds, that includes the retirement:
+  the evidence rule of section 2.2, with the retirement in the place of the revoking
+  delegation. With `compromised` set, every object under a delegation of the current root
+  is refused, except those that a witnessed checkpoint included before
+  `compromised_since`.
 
 Only the kit can retire a DID. The current root cannot: whoever stole the root device
 could otherwise destroy the identity its holder is trying to recover.
