@@ -648,7 +648,7 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
 
 None yet. Milestones R2 (rules 3–6, and R2.1's rules 35–52), R3 (rules 7–22), R4 (rules 29–34)
 and R7 (rules 23–28). The build order for rules 20–20d and 38a, and proposals still open
-(carried standing credentials, a new group's first reporters), are in
+(carried standing credentials, continual reports of verifiable activity), are in
 [`docs/superpowers/specs/2026-12-14-nameserver-standing-design.md`](../../../docs/superpowers/specs/2026-12-14-nameserver-standing-design.md).
 
 # Test Vectors

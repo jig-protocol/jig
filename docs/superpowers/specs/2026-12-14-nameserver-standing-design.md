@@ -29,6 +29,12 @@
    operators to vet anyone.
 7. **No "Black Mirror".** Most servers must handle zero-standing and anonymous users forever.
    Nothing should publicly tie a person to a key.
+8. **Tying one DID across servers is fine** (DJ, 2026-12-14 22:33Z). It is a feature of ruleset
+   groups. Tying a DID to a **human** is the harm.
+9. **Reporting is continual,** not quite real time: low priority in normal running, high
+   priority under attack. Subjects earn standing by **publicly attestable activity**, servers and
+   peers verify it automatically, and servers and nameservers carry standing too, graded on how
+   truthfully they report.
 
 JEP-0009 already carries 2 and 4 in full: event-code reports (rules 7–11), threshold net changes
 (12–13), time-gated accrual (17), and verifiable standing with fraud proofs (35–52). Decisions 3, 5
@@ -128,41 +134,60 @@ that wants to **contribute** standing, and too heavy for a hobby server that onl
 - A group's nameservers sign a **standing credential** for a subject that asks for one:
   `{v, ruleset: H, epoch: N, subject, class, expires_epoch}`, threshold-signed as a net change is
   (rule 13). It lasts a few epochs (ruleset parameter `credential_epochs`; reference 2).
-- The client presents it in the handshake, next to its DID, only to servers whose declared ruleset
-  is `H`, and only when the holder allows it.
+- The client presents it in the handshake, next to its DID, to servers whose declared ruleset is
+  `H`.
 - A server checks the threshold signature against the group's nameserver keys, which it already
   holds with the ruleset document. It makes no network call, keeps no state per subject and runs
   no nameserver. Verification costs a few signature checks.
-- The nameservers learn that a subject asked for a credential, not where it went. The server
-  learns only a class, never the score.
+- The credential names the DID and its class, never the score. Showing the same DID to several
+  servers links it across them, which is fine (decision 8). Nothing in it says who holds the DID.
 - A server outside any group that accepts carried credentials under `H` gets `H`'s teeth without
   ever joining. Its own observations stay local (R2.4) until it chooses to report.
-- An anonymous-credential form (one presentation per server, unlinkable across servers) can
-  replace the plain credential once ARC or ACT is an RFC, as rule 23 already plans for invites.
 
 Combined with 3.1, a tiny server's defaults become structural. It declares the reference ruleset,
 accepts carried credentials, and its strangers draw from a capped pool at a reduced rate behind
 the effort controller. A flood of fresh keys fills the stranger pool and nothing else, and
 established users never wait on it (JEP-0008 rule 23).
 
-### 3.4 Cold start: nobody can become established in a new group
+### 3.4 How standing starts: continual reports of verifiable activity
 
-Rule 40 weights a report by its reporter's standing at `N − 1`, and a reporter with none weighs
-`unknown_reporter_weight` (reference 0). Servers earn standing only from other reporters. So in a
-new group at epoch 0, every reporter weighs 0, nothing accrues, and nobody is ever established.
-JEP-0009 does not say how a group starts, and the anchor work that would (framing section 12, R9)
-is post-MVP.
+Rule 40 weights a report by one bit: `10⁶` if the reporter was established at `N − 1`, else
+`unknown_reporter_weight` (reference 0). In a new group no server is established yet, so every
+report weighs 0 and nobody, server or user, ever becomes established. DJ's model (decision 9)
+removes the loop, because most of what earns standing can be **checked**, not taken on trust.
 
-**Proposal (amendment, rule 40a):** a server that is a party to the group's data contract weighs
-10⁶ as a reporter **by contract**, not by standing, unless its own class is `penalised`. Its own
-standing can take that weight away, and nothing else gives it.
+**Proposal:**
 
-- Being admitted to the contract is the investment that a farm of fresh servers cannot make: the
-  group's existing parties sign it.
-- A server outside the contract weighs `unknown_reporter_weight`, as now. Fake servers cannot
-  manufacture standing for their own fake users (rule 48).
-- The alternative, seeding founding servers' standing in the genesis ruleset, puts a hand-written
-  score into `f`'s input, which rule 20 forbids for everyone else.
+- **Two kinds of event.** A **verifiable** event cites evidence that any party can check without
+  trusting the reporter. Examples: the subject's own signed blocks with the server's `ingest`
+  records (JEP-0005 rule 12), a fork proof, or an invalid proof of work. An **attested** event is
+  the reporter's word, such as a rate-limit breach it observed.
+- **Verifiable events weigh by checking, not by the reporter.** A nameserver (or a sampled peer,
+  JEP-0016) checks the evidence. A checked event counts at full weight whoever reported it, so a
+  new server's honest users accrue from the first epoch. Attested events keep rule 40's weighting
+  by the reporter's standing.
+- **Reporters are graded on truthfulness.** A report whose evidence fails its check, or that a
+  fraud proof contradicts, is a `false-report` event against the reporter (rule 11). The reporter's
+  weight for attested events becomes graded (its score, clamped at 0) rather than one bit.
+- **Continual, prioritised reporting.** Reports flow as a stream, not as one report per epoch.
+  Positive, routine events go in a low-priority batch. Negative events with evidence go at once
+  on a high-priority path, and nameservers process them first. Standing still changes only at
+  epoch close on cosigned time (rule 36), so priority speeds detection, not accrual. While a
+  server is under attack its own local gates (pools, rates, effort) act immediately anyway.
+- **Compromised members.** A group member that reports falsely is caught by the checks above, and
+  a nameserver that signs a wrong net change by rule 44's fraud proofs. Neither can reach the
+  threshold alone (rule 13). The rest of DJ's pencilled-in defences belong in JEP-0010.
+
+**The catch: verifiable is not the same as valuable.** A farm can run its own server, mint
+thousands of DIDs, and have them post real, signed, checkable blocks to each other. Every event is
+verifiable, and none of it is worth anything. Rule 17's accrual cap bounds each DID, not the farm.
+So a verifiable event needs a second bound, and this design proposes one: **a verifiable event
+weighs by its counterparties.** Activity counts in proportion to the standing of the subjects on
+the other side of it (the readers, repliers and channel members who acted on it, on servers other
+than the subject's own). Activity that only unknown DIDs ever touched counts for nothing. That
+keeps rule 48 ("no standing from evidence a subject can manufacture cheaply") true. It needs one
+seed: a group's founding parties, or verdict-confirmed members, as the first counterparties.
+That is the open part.
 
 ### 3.5 What stays as JEP-0009 has it
 
@@ -190,7 +215,7 @@ later one waits for the earlier one to merge.
 | **S2** | R2.3 `ack`: client shows the ruleset and signs; server keeps it; refuses a penalty without one | `jig-core/src/ruleset.rs`, `jig-client`, `jig-cli`, `jig-server/src/auth/` | — |
 | **S3** | Teeth: class-based per-DID rate multiplier and privilege gates, read from `consequences`; ruleset validity checks (no-profit ablation) | `jig-core/src/ruleset.rs`, `jig-server/src/auth/state.rs`, `jig-config` | S0 merged. Works on seeded records first, so it does not wait for S1 |
 | **S4** | R2.4 local standing: the server logs its own events (`good-standing-interval`, `quota-breach` from rate-limit refusals, `invalid-proof`), runs `f`, and serves it through `ReputationSource` in place of `local_member_age_secs` | `jig-server/src/auth/standing.rs` (new), `jig-pipeline/src/persist.rs` | S1, S2 |
-| **S5** | R3 at one nameserver: report intake (rules 7–10), `f` over reports, signed net changes. Not authoritative until a threshold exists, so no server applies it yet | `jig-nameserver` | S1 |
+| **S5** | R3 at one nameserver: continual report intake with priority (rules 7–10, 3.4), checks on verifiable events, `f` over reports, signed net changes. Not authoritative until a threshold exists, so no server applies it yet | `jig-nameserver` | S1 |
 | **S6** | Carried standing credentials: issue at the nameserver, present in the handshake, verify at the server | `jig-nameserver`, `jig-pipeline/src/handshake.rs`, `jig-server/src/auth/` | S3, S5 |
 | **S7** | Key links in `f` (rule 38a) | `jig-core/src/standing.rs` | S1 |
 | **S8** | R4: C2SP tlog, witnessing, epoch close on cosigned time; thresholds across a group | `jig-nameserver`, `jig-server` | S5 |
@@ -204,14 +229,12 @@ changing the ruleset document again.
 
 ## 5. Questions for DJ
 
-1. **Cold start (3.4):** reporter weight by contract membership, as proposed, or something else?
-2. **Carried credentials (3.3):** a plain, threshold-signed credential first, with anonymous
-   credentials later? The plain one tells each server the subject's DID, which it learns at the
-   handshake anyway.
-3. **Privileged actions (3.1):** is the list of seven the right starting set? `federate` and `run`
+1. **Counterparty weighting (3.4):** do verifiable events weigh by the standing of whoever acted
+   on them, and who are a new group's first counterparties?
+2. **Privileged actions (3.1):** is the list of seven the right starting set? `federate` and `run`
    are the two that most change what a tiny server is exposed to.
-4. **JEP-0009 status:** it has been a Draft "until DJ approves the framing" since 2026-10-18. Do
-   today's decisions approve it, with these amendments?
+3. **Rule 47's scope:** per-server, unpublished standing keys stop a DID from being linked across
+   servers, which decision 8 says is not the harm. Keep them, or make group-wide keys the default?
 
 ## 6. Drift found while writing this
 
