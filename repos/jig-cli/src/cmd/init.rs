@@ -125,6 +125,89 @@ pub async fn run(args: InitArgs) -> Result<()> {
         );
     }
 
+    // 5. A recovery kit, offered on a terminal: this key exists on this
+    //    machine only, so losing the machine without a kit loses the identity.
+    offer_recovery_kit(&did_string)?;
+
+    Ok(())
+}
+
+/// Where `jig init` suggests writing the kit: beside the config, named for
+/// the DID, so the holder can find it and move it off this machine.
+pub fn default_kit_path(did: &str) -> PathBuf {
+    let short: String = did
+        .trim_start_matches("did:jig:")
+        .chars()
+        .take(12)
+        .collect();
+    jig_client::identity::default_keys_dir()
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default()
+        .join(format!("recovery-{short}.kit.jigkey"))
+}
+
+/// The line `jig init` prints when it writes no kit.
+pub fn no_kit_hint(did: &str) -> String {
+    format!(
+        "no recovery kit: this identity's key is on this machine only, and losing the \
+         machine loses the identity. Write one and keep it somewhere else (a password \
+         manager, another device): jig keys export --out {}",
+        default_kit_path(did).display()
+    )
+}
+
+/// Offer to write a recovery kit when a person is at the terminal. Anything
+/// but an explicit yes writes none and prints [`no_kit_hint`]; so does a run
+/// with no terminal or with `JIG_NONINTERACTIVE` set, which is never asked.
+fn offer_recovery_kit(did: &str) -> Result<()> {
+    use std::io::{BufRead, IsTerminal, Write};
+    let noninteractive = std::env::var_os("JIG_NONINTERACTIVE").is_some_and(|v| !v.is_empty());
+    let interactive =
+        !noninteractive && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let path = default_kit_path(did);
+    if interactive {
+        print!(
+            "write a recovery kit now? It is the only way back to this identity if this \
+             machine is lost. [y/N] "
+        );
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            // A kit on this machine's disk recovers nothing if the disk is
+            // lost: ask where, so it can go straight to a drive or a synced
+            // folder. Sealed either way (its own passphrase, full Argon2id).
+            print!(
+                "where? Best off this machine (a USB drive, a synced folder). [{}] ",
+                path.display()
+            );
+            std::io::stdout().flush()?;
+            let mut place = String::new();
+            std::io::stdin().lock().read_line(&mut place)?;
+            let path = match place.trim() {
+                "" => path,
+                p => PathBuf::from(p),
+            };
+            let pass = super::passphrase::kit_passphrase(true)?;
+            jig_client::identity::export_kit(
+                &jig_client::identity::default_keys_dir(),
+                did,
+                super::passphrase::key_access()?,
+                &pass,
+                &path,
+            )
+            .with_context(|| format!("writing a recovery kit for {did}"))?;
+            println!(
+                "wrote {}, sealed under the kit passphrase. If it is on this machine, move it \
+                 off now (a password manager, another device); keep the passphrase somewhere \
+                 else. `jig keys verify` checks it",
+                path.display()
+            );
+            return Ok(());
+        }
+    }
+    eprintln!("{}", no_kit_hint(did));
     Ok(())
 }
 

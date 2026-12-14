@@ -102,7 +102,7 @@ label that names no key.
   the local slots use, because a kit is meant to leave the machine and can be attacked
   offline. It is a `.jigkey` like any other, so `jig keys verify FILE` checks it and
   `jig keys import FILE` restores it: the restored file keeps the kit's passphrase slot
-  and gains the slot the machine seals new keys with. The kit holds the same data key as the file it came from. Kits encrypted to an
+  and gains the slot the machine seals new keys with. The kit holds the same data key as the file it came from. `jig init` offers to write one on a terminal, and otherwise prints the export command. Importing restores the identity; it does not add a device (one device per DID in 0.2). Kits encrypted to an
   age recipient (a hardware token, a team key) may be added later as another export
   format, beside this one.
 

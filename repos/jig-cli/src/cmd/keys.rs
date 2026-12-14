@@ -454,6 +454,14 @@ pub fn export(ctx: &CliContext, out: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// What `jig keys import` says after every import: 0.2 has one device per
+/// identity, and the MLS leaf key is the identity key, so a second machine
+/// with the same key cannot share the first one's encrypted channels.
+pub const IMPORT_IS_RESTORE: &str = "this restores the identity on this machine; it does not \
+add a device. If the identity is still in use on another machine, the two cannot both read \
+its encrypted channels. This machine starts with no encrypted-channel memberships, history, \
+pins or contacts.";
+
 /// `jig keys import KIT`: restore an identity from a recovery kit
 /// ([`jig_client::identity::import_kit`]), and make it the configured one
 /// when none is.
@@ -464,6 +472,7 @@ pub fn import(ctx: &CliContext, kit: &std::path::Path) -> Result<()> {
         jig_client::identity::import_kit(&keys_dir, kit, &pass, super::passphrase::key_access()?)
             .with_context(|| format!("importing the recovery kit {}", kit.display()))?;
     println!("{did}");
+    eprintln!("{}", IMPORT_IS_RESTORE);
     let current = ctx.file_config().user.did.clone();
     // An identity is configured when its key is here: a fresh config names a
     // placeholder DID with no key.
