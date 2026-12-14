@@ -1,15 +1,17 @@
 # jig roadmap
 
 Where jig is going, in phases from a public alpha (`v0.1`) to a distributed OS (`v1+`), and the
-decisions that shape the path. Last updated 2026-11-25.
+decisions that shape the path. Last updated 2026-12-14.
 
 **Status in one line:** seven signed v0.2 prereleases are published and install through
 `install.sh` (`v0.2.0-alpha.1`, `alpha.2` and `alpha.4` to `alpha.8`; the `alpha.3` tag has no
-published release), and `v0.2.0`, at gate G2, is the first final release (D35). v0.2 has
+published release), and `v0.2.0` (2026-11-26, #492), at gate G2, is the first final release (D35). v0.2 has
 per-channel MLS encryption with restricted channels always encrypted, TLS by default bound to
 the server's DID, a signed handshake bound to the TLS session, clients that pin servers, names
-and each channel's suite, keys sealed at rest, rate limits and proof-of-work at admission. The
-federation contract, which is partly built, ships as v0.2.x (D35). For what
+and each channel's suite, keys sealed at rest, rate limits and proof-of-work at admission. Since
+`v0.2.0`, every jig endpoint negotiates post-quantum (ML-KEM) TLS key exchange or serves only
+public routes (#530), and 0.3 is a post-quantum flag day (D40). The federation contract, which
+is mostly built, ships as v0.2.x (D35). For what
 works today, gate by gate, see [`RELEASE_READINESS.md`](RELEASE_READINESS.md). This doc is the
 direction, not the status page.
 
@@ -46,7 +48,9 @@ network is the machine: Alan Kay's "objects all the way down".
   cipher-suite identifier ([JEP-0001](../repos/jig-spec/jep/jep-0001-encryption-suites.md)). MLS
   is the default and the first suite implemented. Suites are plug-and-play: an operator who wants
   Signal's protocol, a post-quantum scheme or something else can run it instead, and nothing in the
-  protocol stops them.
+  protocol stops them. From 0.3 every suite and signature is post-quantum, and classical
+  algorithms are refused by name (D40,
+  [JEP-0013](../repos/jig-spec/jep/jep-0013-crypto-agility.md)).
 - **MLS for everything by default.** DMs don't get a scheme of their own. A DM is a channel with
   locked membership, so a conversation grows from DM to group DM to channel without changing suites.
 - **Server operators are untrusted.** Every connection starts with a mandatory handshake
@@ -124,7 +128,7 @@ reserve the hooks for encryption so that turning it on in v0.2 changes a value, 
 | 11 | Mandatory handshake: version + capabilities + suite in server and client | Done |
 | 12 | Public server trial: an experimental, unencrypted server as an optional hello-world target | Open |
 | 13 | `CONTRIBUTING.md` (with the dependency rule below), `CODE_OF_CONDUCT.md`, templates, `CODEOWNERS` | Done |
-| 14 | CLI papercuts: `jig read`, `jig --version`, client reconnect with backoff, `block` stubs | `read` and `--version` done; reconnect and `block` stubs open |
+| 14 | CLI papercuts: `jig read`, `jig --version`, client reconnect with backoff, `block` stubs | `read`, `--version` and `block` (`new`, `build`, `lint`, `run`, `test`) done; reconnect open |
 | 15 | `publish = false` on crates not meant for crates.io | Open |
 | 16 | CI: macOS job, clippy on every crate, federation and bridge counters in `/metrics`, scope jobs by changed paths (note below) | Partial (macOS covered by the install smoke test only). Clippy runs on every crate, and `/metrics` counts federation and bridge ingest (`jig_blocks_ingested_total`, #121). Scoping done: pull requests skip the build jobs when only docs change or while a draft, and the merge queue runs everything |
 | 17 | Collapse the hybrid server config into one struct with `deny_unknown_fields` | Done (#199): one `ServerConfig`, every table denies unknown fields, removed keys fail with a message naming them |
@@ -202,27 +206,43 @@ Since then, each in one or more PRs:
   block ABIs (#291, #299), the v0.2 receipt formats (#308) and the unused nameserver modules
   are gone.
 
-**Exit criteria, as of 2026-11-23:**
+After `v0.2.0` (v0.2.x):
+
+- **Handshake slice 5:** `seen` on authored blocks, the fork and reorder checks, and head
+  gossip from client to carrier and between carriers, with its own rate limits (#495, #504,
+  #511, #514). OP-06 stays Partial for the limits the register names.
+- **Sequencer moves (F2 Task 9, handshake slice 10):** the `sequencer-set` and key-link
+  metadata, a carrying server taking a channel over, writes refused at the old sequencer,
+  readers and clients following the move, and `jig channel move` (#498, #499, #506, #508,
+  #512, #515). Owner key links travel beside an offer (#497, D37) and move roles and
+  membership (#516).
+- **Custody (F2 Task 8):** DID-signed key-package release policies, held requests and the CLI
+  to decide them (#502, #503, #505).
+- **Ended shares (F2 Task 7):** `jig channel prune` removes the members an ended share took
+  with it, prompted rather than automatic (#500, #501).
+- **Post-quantum transport:** every jig endpoint requires ML-KEM key exchange; a classical
+  connection is served only the public allowlist and gets `403 POST_QUANTUM_REQUIRED`
+  otherwise (#530). DM and email-thread slugs use the full 256-bit digest (#531).
+
+**Exit criteria, as of 2026-12-14:**
 
 | # | Criterion | State |
 | --- | --- | --- |
 | 1 | The spec's privacy claims are true | Met. Each chapter's banner and the threat register's status column say what `main` implements (last re-checked in full on 2026-11-23, against `f9cdc2da`; PRs since update the rows they change). Every channel is encrypted except a `public` one (JEP-0014), and the spec says so |
 | 2 | The operator cannot read restricted content | Met (D25) |
-| 3 | A hostile operator's downgrade or false handshake is detected | Met: the slices the D11 plan names for it (1, 3, 4a, 4b, 6, 7) are merged, as are 0, 2, 8 and 9, and OP-01, OP-02 and TM-01 read Mitigated, each within the scope the register states. Slice 5 (`seen` and head gossip, so members compare chains) is not built, so OP-06 stays Partial; slice 10 (`sequencer-set`) lands with F2 |
+| 3 | A hostile operator's downgrade or false handshake is detected | Met: the slices the D11 plan names for it (1, 3, 4a, 4b, 6, 7) are merged, as are 0, 2, 8 and 9, and OP-01, OP-02 and TM-01 read Mitigated, each within the scope the register states. Slices 5 (`seen` and head gossip; #495, #504, #511, #514) and 10 (`sequencer-set`; #512, #515) are built in v0.2.x; OP-06 stays Partial for the limits the register names |
 | 4 | Suites are pluggable, shown through the registry with conformance vectors | Met (#165) |
-| 5 | The federation contract is specified, and two jig servers federate an encrypted channel through it | Not a `v0.2.0` gate: it ships as v0.2.x (D35, DJ, 2026-11-23). Not met: F2 Tasks 0a, 0b and 1 to 6 are merged. Task 0c is mostly done (#430; `jig:<cid>` is not parsed yet). Task 7 is partly done: a follower carries an MLS channel through its mirror of the group (#378), but a `contract-end` removes no one. Task 8 is partly done (#440, #461, #463): DID-signed release policies, held requests, the Welcome mailbox and one package per device remain. Task 10 is partly done: per-peer quotas are enforced before ingest. Task 9 (the contract half of a sequencer move) and Task 11 (the end-to-end test, JEP-0005 out of Draft) are not started |
+| 5 | The federation contract is specified, and two jig servers federate an encrypted channel through it | Not a `v0.2.0` gate: it ships as v0.2.x (D35, DJ, 2026-11-23). Not met. Merged: F2 Tasks 0a, 0b, 0c (`jig:` links, #496) and 1 to 7 (`prune` after a `contract-end`, #500). Task 8: release policies and held requests are merged (#502, #503, #505); the Welcome mailbox and one package per device remain. Task 9: the sequencer move is merged (#506, #508, #512, #515, #516); the owner-race gate and the MLS roster move are open (#517, #518). Task 10: per-peer quotas, relay bounds and head-gossip limits are merged (#494, #511). Task 11: the federated-pair harness is merged (#509); the end-to-end test (`h15_channel_contract`) and JEP-0005 out of Draft remain |
 | 6 | An external audit is scoped | Scoped (D27, decided 2026-10-25): Phase 1 before G3, Phase 2 after code-complete |
 
 Still to do in this phase:
 
-- **Federation (D12, D24), in v0.2.x (D35):** the rest of F2 Task 0c (`jig:<cid>`), member
-  removal after a `contract-end` (Task 7), the rest of custody (Task 8), the contract half of a
-  sequencer move (Task 9), the rest of the abuse defences on federation links (Task 10), and
-  the end-to-end test (Task 11). Nameserver-led shared contracts for trusted subnets and
+- **Federation (D12, D24), in v0.2.x (D35):** the Welcome mailbox (Task 8), the owner-race
+  gate and the MLS roster move under a key link (Task 9, #517, #518), and the end-to-end test
+  with JEP-0005 out of Draft (Task 11). Nameserver-led shared contracts for trusted subnets and
   ruleset groups follow. Federating with a differently built server comes after the MVP.
-- **Handshake slices 5 and 10:** `seen` and head gossip, so members compare chains and detect
-  omission (OP-06); `sequencer-set`, with F2. Reputation in the welcome stays `null` until
-  the reputation design (D15, D21) lands.
+- **Handshake:** a client on two servers does not yet carry one server's head to the other
+  (OP-06). Reputation in the welcome stays `null` until the reputation design (D15, D21) lands.
 - Multi-device. One device per DID today.
 - A documented server-key rotation ceremony. Rotation works (#298, #302), but a link is signed by
   the old key, so a lost key still means restoring it from backup.
@@ -230,8 +250,8 @@ Still to do in this phase:
 - PROXY protocol v2 on the nameserver listener, so its per-client rate limits still apply behind a
   TCP/SNI passthrough proxy. A `config` or `contract` suffix needs passthrough, and today every
   client behind one shares the proxy's limit.
-- Rate limits and deduplication for head gossip, with handshake slice 5 (lane F2-C): the rest of
-  F2 Task 10. The peer policy is published in the signed server manifest since #275. What a
+- Abuse defences on federation links (F2 Task 10): head gossip has its own rate limits (#511).
+  The peer policy is published in the signed server manifest since #275. What a
   peer streams counts against its quota at the follower (#311), and so do the writes it relays
   to the owner (#494). Nothing is queued while a sequencer is down: relayed writes are bounded
   in flight and refused with a code, never dropped (#494). Only configured peers stream or
@@ -241,6 +261,11 @@ Still to do in this phase:
 
 ### Phase 2: executable blocks (`v0.3`)
 
+- **Post-quantum flag day (D40,
+  [JEP-0013](../repos/jig-spec/jep/jep-0013-crypto-agility.md)):** ML-DSA-87 signatures, `k`
+  DIDs rooted in SLH-DSA, one MLS suite (ML-KEM-1024, AES-256-GCM, SHA-384, ML-DSA-87) and
+  256-bit symmetric keys. 0.3 reads no 0.2 identity, signature or channel, and ships with the
+  crate rename.
 - The **Wasm Component Model + WIT** as the block ABI.
 - Host functions granted strictly through manifest capabilities (the capability names, scopes and
   attenuation order are defined in `jig-core/src/grant.rs`, #205; the runtime links one
@@ -332,7 +357,7 @@ Settled on 2026-10-05 unless noted. Open items follow the table.
 | D10 | Should deployed servers track `main` or tags? | Both: a canary on tagged releases and a bleeding-edge deployment on `main`. |
 | D11 | How far does the protocol trust server operators? | Not at all. Malicious operators are in scope; every connection starts with a mandatory handshake, and clients fail closed. |
 | D12 | Mixed encryption suites across federated servers? | Cross-server channels are a data contract over the transmission. The contract fixes the channel's suite; a server that can't speak it is refused. Trusted subnets may share a nameserver-led contract. |
-| D13 | Signal's post-quantum protocol vs MLS as the plug-in shape? | **Deferred.** Suites stay pluggable, shown in v0.2 by a test-only second suite with conformance vectors. Choosing a production second suite is a stretch goal. Settled 2026-10-18. |
+| D13 | Signal's post-quantum protocol vs MLS as the plug-in shape? | **Deferred.** Suites stay pluggable, shown in v0.2 by a test-only second suite with conformance vectors. Choosing a production second suite is a stretch goal. Settled 2026-10-18. The production suite at 0.3 is superseded by D40. |
 | D15 | Discovery design? | A design project of its own, with proof-of-work and reputation built in. Only the JEP stub is in v0.1. |
 | D18 | Where does the threat register live? | Decisions in `jig-spec`, normative and terse; analysis in `docs/`. |
 | D19 | Does an anchor nameserver set rules for the network? | No. An anchor gives a high-security zone initial coordination, and joining it is opt-in. Users can run their own zones at any security level, or just connect to servers. Settled 2026-10-13. |
@@ -356,6 +381,7 @@ Settled on 2026-10-05 unless noted. Open items follow the table.
 | D37 | How does a share offer prove the owner rotated keys (#375)? | The owner's key-link chain, from the DID the channel's creation block names to the offer's signer, travels in its own peer frame beside the `contract-offer`, not inside it. Servers ignore peer frame kinds they do not know, so the frame is additive. Decided (DJ, 2026-11-23). |
 | D38 | What does a `v0.2.0` node do when a channel's sequencer moves? | It fails closed on that channel. The expected-sequencer rule (D11 slice 10, `sequencer-set`) arrives with F2 in v0.2.x. Decided (DJ, 2026-11-23). |
 | D39 | How does multi-device arrive? | As one MLS leaf per device, under a new suite or channel term. `v0.2.0` allows one leaf per DID, so a `v0.2.0` node refuses such a channel as an unsupported suite rather than misreading it. Decided (DJ, 2026-11-23). |
+| D40 | How does jig respond to the classical-curve advisories? | X25519, Ed25519 and P-256 are treated as broken. Post-quantum is mandatory from 0.3.0, a flag day that reads nothing from 0.2 (JEP-0013, Draft). TLS key exchange is already post-quantum only (#530). Decided (DJ, 2026-12-03). |
 
 D3, D14, D16 and D17 concern the Riverdance GUI's licence and internal hosting and are tracked
 outside this repo.
@@ -363,7 +389,8 @@ outside this repo.
 ### Still open
 
 1. Where the public trial server runs, and whether it tracks the canary or `main` (D4).
-2. Which production second suite to build, if any, after v0.2 (D13).
+2. ~~Which production second suite to build, if any, after v0.2 (D13).~~ Decided 2026-12-03:
+   one post-quantum MLS suite at 0.3 (D40).
 3. ~~Publishing a release.~~ Done: `v0.2.0-alpha.1` (2026-10-19) and `v0.2.0-alpha.2`
    (2026-10-25) were cut as fresh tags from `main`, signed, and install-smoked against the
    published release.

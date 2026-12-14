@@ -480,8 +480,9 @@ exchange that includes ML-KEM.
   post-quantum-enforcing terminator is in front, in which case that terminator carries this
   rule.
 
-The implementation is on `feat/pq-transport`, which covers key exchange only and defers to
-this section for authentication.
+Key exchange is implemented on `main` (#530): `jig-pipeline/src/tls_policy.rs`, the gates in
+`jig-server/src/pq_gate.rs` and `jig-nameserver/src/pq_gate.rs`, and `jig-client/src/tls.rs`.
+It covers key exchange only and defers to section 5.3 for authentication.
 
 ### 5.3 Server authentication
 
@@ -663,13 +664,13 @@ when this JEP is accepted.
 
 # Reference Implementation
 
-None yet. The 0.3 plan touches:
+Section 5.2, post-quantum key exchange, is implemented (#530). Nothing else is yet. The
+0.3 plan touches:
 - `jig-core`: `did.rs`, `cose.rs`, `crypto.rs`, `request_auth.rs`, `tls_binding.rs`,
   `admission_pow.rs`, `bundle.rs`, `suite.rs`;
 - `jig-pipeline`: `handshake.rs`, `ingest.rs`;
 - `jig-mls`: `lib.rs`, `delivery.rs`, `member.rs`, `credential.rs`.
 
-The transport work is on `feat/pq-transport`.
 
 # Test Vectors
 

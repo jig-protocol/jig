@@ -16,7 +16,7 @@ It includes:
 
 ## License
 
-This project is licensed under the GNU Affero General Public License v3.0 - see the [LICENSE](LICENSE) file for details.
+Dual-licensed under MIT OR Apache-2.0, at your option. See [`LICENSE-MIT`](../../LICENSE-MIT) and [`LICENSE-APACHE`](../../LICENSE-APACHE) at the repository root.
 
 ## Features
 
@@ -112,4 +112,4 @@ cargo doc --open
 
 ## Contributing
 
-See [CONTRIBUTING.md](../CONTRIBUTING.md) for details.
+See [CONTRIBUTING.md](../../CONTRIBUTING.md) for details.
