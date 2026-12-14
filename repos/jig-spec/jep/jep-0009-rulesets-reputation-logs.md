@@ -1,7 +1,7 @@
 +++
 jep = 0009
 title = "Rulesets, Reputation and Transparency Logs"
-status = "Draft"
+status = "Review"
 type = "Standards Track"
 category = "Security"
 authors = ["DJ <dev@jig.onl>"]
@@ -27,14 +27,17 @@ Reputation is one number per subject per ruleset (D21). This JEP specifies:
 - **standing that compute cannot buy:** accrual gated by time, and budgeted invites whose inviter
   can be identified only after a human-confirmed verdict;
 - **transparency logs** at servers and nameservers, witnessed within a ruleset group;
+- **zones:** a ruleset group whose servers and nameservers share standing under one data
+  contract, for mutual defence (rule 47a);
+- how a new group's first standing is **seeded** (rule 22a);
 - when reputation becomes a protocol input (OP-10).
 
 Design record and decisions:
 [`docs/superpowers/specs/2026-10-18-reputation-pow-tribunals-framing.md`](../../../docs/superpowers/specs/2026-10-18-reputation-pow-tribunals-framing.md),
 sections 6, 7, 8.1, 8.2, 9 and 17. Milestones R2, R3, R4 and R7.
 
-**Draft.** It is held as a draft until DJ approves the framing. Parameter values are reference
-defaults, to be measured.
+**Review.** DJ approved the framing on 2026-12-14. Parameter values are reference defaults, to be
+measured. Invites (rules 23–26) wait on a post-quantum token scheme (rule 23).
 
 # Motivation
 
@@ -62,7 +65,7 @@ Non-goals:
 
 1. Every signed object in this JEP is a COSE_Sign1 (RFC 9052) over a deterministic-CBOR payload
    (RFC 8949 §4.2.1):
-   - `alg` is EdDSA;
+   - `alg` is the signer's signature algorithm: EdDSA in 0.2, and JEP-0013's suites from 0.3;
    - there is no `kid`: each object's rule says whose key must verify it. A ruleset document is
      signed by one of its `authors`, an `ack` by its `subject`, and a report by its `reporter`;
      a verifier tries those keys;
@@ -91,7 +94,7 @@ Non-goals:
      Either is `null` when the ruleset does not use it.
    - Every parameter's unit is fixed by rule 52.
    - `invites` and `binding` declare which optional mechanisms the ruleset uses: invites,
-     linked vouching (rule 27), person-binding (rule 28).
+     linked vouching (rule 27). `binding` never names person-binding (rule 28).
 4. **Declaration.** A server that applies a ruleset MUST name it in its signed welcome and
    `server-manifest` (JEP-0002) as `{id, version, hash, url}`.
    - In the welcome, it is signed only to a hello that asks (JEP-0002 rule 2, tag 5), so a
@@ -233,16 +236,47 @@ Non-goals:
     `--anon` session key. It is a stranger for its whole session. An `--anon` key can neither
     invite nor be invited.
 
+22a. **Seeds.** A group starts with no established reporter and no established subject, so
+    nothing could ever accrue (rule 40). Its founders seed it:
+    - the group's founding data contract, signed by every founding party, lists **seeds**: the
+      subjects the founders vouch for at launch, such as the founding team and the people they
+      invite. A later seed needs a threshold amendment to the contract (rule 13);
+    - each seed is logged as a `seed` leaf `{v, ruleset: H, subject_commit, amount}` (rule 32),
+      so the number of seeds, and when they were made, is public within the group's log;
+    - `f` adds `amount` (at most `seed_start`) to the subject's `r`, and treats the subject as
+      established, whatever its age, for `seed_epochs` epochs from the seed's epoch;
+    - **seeds decay.** `f` keeps seeded evidence apart from earned evidence and decays it by
+      `lambda_seed` per epoch, which is never slower than `lambda_pos` and which a ruleset sets
+      so that a seed is gone within months. Earned evidence never refills it. A seeded subject's
+      long-run standing is what its own activity earns;
+    - **seeds are independent.** Seeds come from at least `min_seed_parties` founding parties
+      that are not under one operator, and no party signs more than `max_seeds_per_party` of
+      them, so no one team's blind spots become the group's;
+    - a group seeds at most `max_seeds` subjects over its life. Seeds count once, and a seed
+      that a verdict penalises costs the parties who proposed it the ruleset's inviter penalty
+      (rule 26).
+
+    A seeded score is the founders' word, so it binds only those who trust the group. Another
+    group computes its own standing and imports none (rule 15).
+
 ## Invites
 
 23. An established subject receives `invites_per_period` **invite tokens** per period from a group
     nameserver.
-    - Each token is an RSA blind signature (RFC 9474, `RSABSSA-SHA384-PSS-Deterministic`) under
-      the group's invite key for the period.
+    - **The budget regrows slowly.** Unused tokens carry over up to `invite_budget_cap` and no
+      further, so an inviter cannot save up a swarm.
+    - **Bad invitees cost the inviter.** A penalty applied to an invitee within
+      `invite_liability_epochs` of redemption is evidence against its inviter once the tag is
+      opened (rule 26), and costs the inviter its budget.
+    - Each token is a blind signature under the group's invite key for the period, in a
+      **post-quantum** scheme. A forged token is a free invite past every bound below, so a
+      scheme whose security rests on factoring or discrete logarithms (RSA blind signatures,
+      RFC 9474; ARC; ACT) MUST NOT be used.
     - The issuing nameserver records only how many tokens it issued to each subject.
     - Redemption is unlinkable to issuance.
-    - Once a rate-limited anonymous credential scheme (ARC or ACT) is published as an RFC, a
-      ruleset MAY name it instead.
+    - **Pending.** The scheme is registered by amendment to this JEP. Until one is, no token
+      can be issued, and a ruleset MUST set `invites_per_period` to 0. A group's first members
+      enter by seed (rule 22a), not by invite.
 24. **Redemption.** A newcomer presents a token at registration or admission, together with an
     **inviter tag**. The verifier MUST refuse a token already redeemed. The newcomer then:
     - enters the invited pool (JEP-0008 rule 21);
@@ -253,7 +287,7 @@ Non-goals:
     - The tag is bound to the token by the token's message.
     - Nobody can read a tag without the seat threshold.
     - The verifiable-encryption and threshold-decryption scheme is registered by amendment to this
-      JEP, and R7 selects it. Until a scheme is registered, invites carry no tag, and a ruleset
+      JEP, and R7 selects it. It MUST be post-quantum, as rule 23's tokens are. Until a scheme is registered, invites carry no tag, and a ruleset
       that allows invites MUST set `invites_per_period` low enough to be its only accountability.
 26. **Opening a tag** requires a tribunal verdict that a person confirmed (JEP-0010). Each seat
     releases its decryption share only by a person's act at that seat, and the release is
@@ -267,8 +301,11 @@ Non-goals:
     - A client MUST warn the holder before signing one.
     - Vouches weigh by the voucher's standing and are capped per voucher.
     - A vouchee's losses propagate to its vouchers by the ruleset's factor.
-28. **Person-binding** is OPTIONAL, and only a ruleset that declares it in `binding` may use it.
-    The protocol never requires it, and no ruleset at null-sec MAY use it.
+28. **No person-binding.** No ruleset may tie a DID to a person, and no rule in this JEP reads
+    any attribute of the person who holds a DID. Linking one DID across a group's servers is
+    what a group is for (rule 47a). Linking a DID to a human is the harm this protocol is built
+    to resist: it ends ablation (JEP-0013 section 2.6), and it turns standing into a public
+    record of a person. A ruleset document whose `binding` names it is invalid.
 
 ## Transparency logs
 
@@ -367,6 +404,7 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
     - `admit-proof`: `{v, subject_commit, proof: CID, effort}`, logged when a server accepts a
       subject's admission proof of work (JEP-0008 rule 21; rule 49);
     - `fraud-proof` (rule 44);
+    - `seed` (rule 22a);
     - `key-link` (JEP-0012), as rule 38a says.
 38a. **Key links carry state.** When a `key-link` leaf from `old` to `new` is in the epoch log, and
     both subjects' `ack`s for `H` are in it before the link:
@@ -381,8 +419,10 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
 
     A link is the only way standing moves between DIDs. Without one, a new DID is `unknown`.
 39. **State.** For each subject, `R` holds
-    `{r, s, first_epoch, last_epoch, pinned: [{amount, until_epoch}], applied}`:
+    `{r, s, seeded, first_epoch, last_epoch, pinned: [{amount, until_epoch}], applied}`:
     - `r` and `s` are the fixed-point evidence of rule 40;
+    - `seeded` is seeded evidence (rule 22a), kept apart from `r` and added to it wherever the
+      score is computed;
     - `first_epoch` is the first epoch in which `f` added evidence about the subject, and
       `last_epoch` the latest. A report that weighs nothing, such as one from an unknown reporter
       weighted 0, adds no evidence, creates no state and starts no clock;
@@ -398,7 +438,8 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
     - All arithmetic is exact integer arithmetic in signed 128-bit. Division rounds towards
       negative infinity. No floating point is used anywhere.
     - For each subject in each epoch, in this order:
-      1. **Decay:** `r ← r − ⌊r · λ_pos / 10⁶⌋`, and `s ← s − ⌊s · λ_neg / 10⁶⌋`. Pinned amounts do
+      1. **Decay:** `r ← r − ⌊r · λ_pos / 10⁶⌋`, `seeded ← seeded − ⌊seeded · λ_seed / 10⁶⌋`,
+         and `s ← s − ⌊s · λ_neg / 10⁶⌋`. Pinned amounts do
          not decay, and leave `pinned` for `s` at `until_epoch`.
       2. **Per reporter:** sum each reporter's `weight(code) × count` for the subject. Cap the
          positive part at `per_reporter_cap` and the negative part at `per_reporter_neg_cap`
@@ -413,7 +454,7 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
          `accrual_per_period` (rule 17). Negative evidence is not capped by accrual.
       4. **Add:** `r ← r + positive`, and `s ← s + negative`.
     - **Score**, in parts per million:
-      `score = ⌊(r − s) · 10⁶ / (r + s + 2 · 10⁶)⌋`, so `−10⁶ ≤ score < 10⁶`. The floor reaches
+      `score = ⌊(r − s) · 10⁶ / (r + s + 2 · 10⁶)⌋`, with `r` here counting `seeded` too, so `−10⁶ ≤ score < 10⁶`. The floor reaches
       −10⁶ once `s` exceeds about 2 · 10¹² micro-units, because negative evidence has no accrual
       cap.
 41. **Age is counted in epochs:** `age = N − first_epoch + 1`. A subject is established at `N`
@@ -437,7 +478,7 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
 
     - `log` is the epoch log's closing checkpoint for `N`.
     - `standing_root` is the RFC 6962 Merkle root over one **state leaf** per subject,
-      `{standing_key, r, s, first_epoch, last_epoch, pinned, applied}`, sorted by
+      `{standing_key, r, s, seeded, first_epoch, last_epoch, pinned, applied}`, sorted by
       `standing_key` (rule 47).
     - `prev` is the CID of the signer's checkpoint for `N − 1`.
 
@@ -526,6 +567,31 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
       leaves.
 
     State leaves show the distribution of standing under `H`, never who holds which.
+47a. **Zones.** A **zone** is a ruleset group whose servers and nameservers share standing under
+    one data contract, for mutual defence. Within a zone, rule 47's scope is relaxed: one DID is
+    one subject across the zone, and the zone's members may find its state leaf.
+    - The group's nameservers draw one `key_salt` per subject for the whole group, and give it,
+      under the data contract, to every member, as rule 32's salts.
+    - A carried standing credential (the subject's own proof of its class, signed by the
+      group's nameservers) names the DID, so every server it is shown to links it. That is
+      intended.
+    - Nothing outside the zone can find a DID's state leaf without the salt, and nothing in a
+      zone ties a DID to a person (rule 28).
+
+    How much a zone's standing is worth is a property of the zone: the number and independence
+    of its parties, its witnesses and its ruleset. The `high-sec`, `low-sec` and `null-sec`
+    descriptors describe that strength. How they are computed is not yet specified.
+47b. **Farm detection.** A zone's nameservers SHOULD look for farms in the graph they already
+    hold: which reporters' events and which counterparties' activity made which
+    subjects established. A cluster of subjects whose standing comes almost wholly from one
+    another, or from one reporter, is flagged, by SybilRank-style analysis or similar.
+    - A flag is evidence for a tribunal (JEP-0010), never an input to `f`. `f` stays a function
+      of the log (rule 37).
+    - The analysis runs on reporters and contribution counts, never on the invite graph, which
+      nobody holds (rule 25).
+    - Each zone publishes, per reporter, how many subjects its reports helped establish, so a
+      farm server is visible to everyone who trusts the zone. A farm can still mislead the zones
+      that trust it, but only them, and in the open.
 48. **Sybil cost stays an input.** `f` MUST NOT let a subject gain standing from evidence it can
     manufacture cheaply. Under `jig-beta-v1`:
     - accrual is capped per epoch (rule 17);
@@ -620,6 +686,8 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
 - **A late witness.** When a checkpoint has exactly `witness_threshold` cosignatures, the latest
   of them sets its epoch time, so one late witness can delay an epoch's close (rule 36). That only
   slows accrual. It cannot speed it.
+- **Seeds are the founders' word** (rule 22a). They are bounded by `max_seeds`, by decay, and by
+  the independence rule, and they bind only those who trust the zone.
 - **Shallow penalties.** A holder can always ablate a penalised key, so a penalty costs at most
   the standing it sheds plus the re-entry price (rule 20d). Against a key that earned nothing,
   the re-entry price is the only deterrent, and it is only as high as the ruleset keeps
@@ -630,6 +698,8 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
 **Privacy:**
 
 - The PV-03 carve-out is exactly one: the inviter tag, which opens only under rule 26.
+- No ruleset ties a DID to a person (rule 28). Within a zone, one DID is one subject on every
+  server (rule 47a); outside it, standing stays per server and unpublished (rule 47).
 - Reports never link subjects.
 - Logs carry subject commitments, not user DIDs.
 - State leaves are keyed by a salted `standing_key`, so standing is per server and unpublished
@@ -672,7 +742,9 @@ To be added with each milestone:
 - **Global trust propagation.** It pools across groups, so an attacker inflates it everywhere at
   once (D21).
 - **Social-graph Sybil defences (SybilLimit and similar) as protocol mechanisms.** They depend on
-  fast mixing that later measurements dispute, and the graph links identities.
+  fast mixing that later measurements dispute, and the graph links identities. Graph analysis
+  survives only as detection over reporters (rule 47b): its flags go to a tribunal, and `f`
+  never reads them.
 - **A nameserver that sees both inviter and invitee.** It would hold the group's invite graph. The
   threshold tag gives the same accountability with nobody holding the graph.
 - **The prototype's hourly Merkle roots over JSON.** They have no inclusion or consistency proofs.
