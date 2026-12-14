@@ -205,7 +205,7 @@ so. A compatibility promise is still a BLOCKER for the day one is made.
 | Deployment docs | Yes | [`deploy/README.md`](../deploy/README.md): systemd units, the security model with a private network as defence in depth, install, TLS, backups, restore, sealing and rotating the server key, the nameserver, and gotchas. [`deployment/install-benchmark.md`](deployment/install-benchmark.md) measures the 60-second install. |
 | Per-crate rustdoc | Partial | Module- and item-level doc comments are dense and unusually good (the `//!` headers carry real rationale). But **no crate sets `#![warn(missing_docs)]`** and none carries `[package.metadata.docs.rs]`, so there is no rendered API reference anywhere. Only `integration-tests` sets `publish = false`; the rest are publishable-by-accident. |
 | `jig-spec` book | Yes | mdbook under `repos/jig-spec/`. Describes much unshipped behaviour. Each chapter's banner, and the threat register's status column, say what the reference implementation does (re-checked 2026-11-23, #482); `message-format.md` is bannered as historical, not the wire format. |
-| Riverdance | Not in this repo | The unfinished GUI is not part of this repository. Its licence is undecided, and it is not a working client. |
+| Riverdance | Not in this repo | The unfinished GUI is not part of this repository. It will be licensed under the Business Source License 1.1 (decided; not yet granted), and it is not a working client. |
 
 **Verdict: GAP.** The front-door files exist and the spec is bannered; what
 remains is a rendered API reference and `publish = false` on crates not meant for
@@ -230,7 +230,8 @@ it isn't reusable by everyone for everything."*
 ### Carve-outs
 
 **Riverdance is not in this repository.** A client application is not protocol surface,
-and the reusability argument does not transfer to it. Its licence is undecided, and the
+and the reusability argument does not transfer to it. It will be licensed under the Business Source
+License 1.1 (decided; no licence is granted until its `LICENSE` file is committed), and the
 client is not functional. It lives outside this tree, so its status cannot contaminate
 the protocol crates.
 
