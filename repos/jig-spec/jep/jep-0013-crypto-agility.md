@@ -397,6 +397,12 @@ verifier can tell that a device was added.
 4. The new device seals what it received under its own slots. No server learns that a
    pairing happened.
 
+The shared operational key never signs as an MLS leaf. RFC 9420 section 7.3 requires every
+leaf in a group to have its own signature key, which is why a 0.2 identity copied to a
+second machine cannot share its encrypted channels. In 0.3 each device makes its own key
+packages, each with a fresh leaf key that the operational key certifies (section 4.3), so
+two devices of one DID are two distinct leaves.
+
 Each paired device keeps its own long-term ML-KEM-1024 key and the list of its siblings'
 keys, held only on the holder's devices, so that a later operational key can be pushed to
 every remaining device. The root stays on the root device. A holder MAY move it to
@@ -444,12 +450,27 @@ identity layer is built so that ablation stays possible:
 
 So making a DID is free: a client needs no server, nameserver, registration or fee to mint
 one. That is deliberate, and it means most servers will see DIDs with no standing for as
-long as they run. The defense is not in the identity layer. A DID with no standing is
-allowed little: admission proof-of-work (JEP-0008), rate limits, and the ruleset's tiers
-(JEP-0009, JEP-0014) decide what it may do, and standing has to cost time or work to earn,
-so that minting DIDs in bulk buys an attacker nothing. Standing belongs to one DID and does
-not follow a holder to another unless they link it, which is the price of ablation and
-its point.
+long as they run. The defense is not in the identity layer:
+
+- **Standing is computed by nameservers, not by jig.** A ruleset group's nameservers,
+  which share a data contract, compute each DID's standing from servers' reports (JEP-0009
+  rules 7 to 13). Assigning names and assigning standing are a nameserver's two roles.
+  There is no central score, and no party outside a group needs to agree with it.
+- **Standing has teeth only where it gates something.** A server ties a DID's
+  authoritative standing to its rate limits, its admission proof-of-work (JEP-0008), the
+  privileges its ruleset's tiers grant (JEP-0009, JEP-0014), and outright access. A DID
+  with no standing is allowed little, and standing costs time or work to earn, so that
+  minting DIDs in bulk buys an attacker nothing. This is what lets a small server resist
+  attack without vetting anyone.
+- **Ablation sheds standing, both ways.** Standing belongs to one DID. A holder who drops
+  a DID drops what it earned, and what it was penalised for, unless they link it to the
+  new one (JEP-0012), which carries both. Shedding a misbehaving identity is possible, and
+  it always costs the good standing with it: that is the price of ablation, and its point.
+
+Until nameservers compute standing (JEP-0009 is a Draft, and no nameserver computes net
+changes yet), servers have only proof-of-work, rate limits and operator configuration to
+gate DIDs with no standing. Free identities make that work a prerequisite of 0.3, not an
+add-on.
 
 **`--anon` identities** (D20) are DIDs whose next root key is generated and discarded at
 first run. They never rotate, never pair, and have no kit; their holder ablates instead.
@@ -789,9 +810,10 @@ PV-03 (linking identities).
   this DID exists and acts there. A server that keeps every `key-update` it sees learns
   that DID's rotation history in its own channels, and no more.
 - **Free identities.** Minting a DID costs nothing, so the identity layer is no defense
-  against bulk DIDs. Admission proof-of-work, rate limits and earned standing are (section
-  2.6). A server that gives a DID with no standing more than a fresh one would get has
-  chosen to.
+  against bulk DIDs. Admission proof-of-work, rate limits and standing computed by a
+  group's nameservers are (section 2.6). A server that gives a DID with no standing more
+  than a fresh one would get has chosen to. Until nameservers compute standing, a server
+  has only proof-of-work, rate limits and its own configuration.
 - **Pairing.** The pairing secret comes from ML-KEM-1024, and the user's comparison of the
   short authentication string stops a relay that substitutes its own encapsulation key.
   A user who skips the comparison can pair an attacker's device.
