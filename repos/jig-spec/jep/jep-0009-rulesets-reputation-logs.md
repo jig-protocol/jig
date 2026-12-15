@@ -587,7 +587,10 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
     *Informative.* People describe how strong a group's standing is in three loose words, and
     nothing in the protocol classifies a contract, server, nameserver or standing by them:
     - **null-sec:** anonymity allowed; standing is neither read nor written, and every client is
-      treated as having none;
+      treated as having none. Treating everyone as zero-standing is not an open door: the
+      defences that need no standing still apply in full, namely per-DID and per-address rate
+      limits, capacity pools and admission proof of work (JEP-0008 rules 21–23 and 29), and a
+      null-sec server MUST NOT turn them off;
     - **low-sec:** small networks with self-administered, low-friction rules that do not
       translate to one another;
     - **high-sec:** a large network under common rules and penalties, where standing on one
