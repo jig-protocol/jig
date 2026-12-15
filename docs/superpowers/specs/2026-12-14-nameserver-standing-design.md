@@ -157,7 +157,7 @@ that wants to **contribute** standing, and too heavy for a hobby server that onl
   `N`, with its cosignatures (rule 36). The server keeps one number per group: the highest epoch
   it has seen in any credential or checkpoint from that group, which only goes up. It refuses a
   credential whose `expires_epoch` is below that number. So an old credential stops working as
-  soon as the server sees any newer one, from anybody. A quiet server could still accept a stale
+  soon as the server sees, from anybody, a credential or checkpoint past its `expires_epoch`. A quiet server could still accept a stale
   credential, so it also refuses one whose checkpoint's epoch time is more than
   `credential_epochs × epoch_secs` behind its own clock. That uses wall-clock time, so it stays
   local admission policy, and `f` still never reads a clock.
