@@ -262,9 +262,9 @@ changing the ruleset document again.
    are the two that most change what a tiny server is exposed to.
 2. **Witness maths (rule 48):** scaling, gating or both, and at what `min_witnesses`, is settled
    in S1 with vectors. The rule says SHOULD until then.
-3. **The `high-sec` and `null-sec` names:** they are ids of reference rulesets in code and
-   vectors (`jig-core`, `vectors/0009/rulesets/`). Keep them, or rename them before anything shows
-   them to users?
+3. **Renaming `null-sec`** (to `anon-sec` or `no-sec`) is optional (DJ, 2026-12-15). The ruleset
+   ids are templates, not labels on a group in operation. A rename touches `jig-core`, the
+   vectors and other JEPs, so it would be its own PR.
 
 **Pending elsewhere:** the post-quantum invite token scheme (rule 23, #547). Until it is
 registered, invites are off and a group's first members enter by seed.

@@ -581,7 +581,21 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
     A group is its data contract and nothing more: the protocol has no zone object, token or
     security label. Groups MAY give themselves a shared name for people to read, and no rule
     reads it. How much a group's standing is worth (its parties, their independence, its
-    witnesses, its ruleset) is for each server and client to judge.
+    witnesses, its ruleset) is for each server and client to judge. All meaningful
+    interpretation of standing comes from the data contract.
+
+    *Informative.* People describe how strong a group's standing is in three loose words, and
+    nothing in the protocol classifies a contract, server, nameserver or standing by them:
+    - **null-sec:** anonymity allowed; standing is neither read nor written, and every client is
+      treated as having none;
+    - **low-sec:** small networks with self-administered, low-friction rules that do not
+      translate to one another;
+    - **high-sec:** a large network under common rules and penalties, where standing on one
+      server is interpreted identically by all the others.
+
+    The reference rulesets that carry these names (`jig-reference`, `community`, `high-sec`,
+    `null-sec`) are templates for servers and nameservers to adapt, not parameters any group
+    must use or a label for a group in operation.
 
 47b. **Farm detection.** A group's nameservers SHOULD look for farms in the graph they already
     hold: which reporters' events and which counterparties' activity made which
