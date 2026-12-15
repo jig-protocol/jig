@@ -165,7 +165,8 @@ Non-goals:
     - For each subject, keep positive evidence `r` and negative evidence `s`, each the sum of
       weighted, capped contributions.
     - The score is `(r − s) / (r + s + 2)`.
-    - A subject with `r = s = 0` and no reports has **no score**: it is unknown, not zero.
+    - A subject with `r = s = 0` and no reports has **no score**, not a zero score. Its class
+      still follows rule 20a: `unknown`, unless its admission makes it `aged` or `invited`.
     - Each period, `r` decays by `λ_pos` and `s` by `λ_neg`, both ruleset parameters. Verdict
       penalties (JEP-0010) do not decay until their term ends.
     - Conformance vectors pin the maths. Implementations MUST agree to the last bit given the same
@@ -233,7 +234,9 @@ Non-goals:
       `unknown` no more than `aged` or `invited`, and neither of those more than `established`,
       in every column (pool, rate, effort, privileges, join role), and SHOULD keep `unknown` low enough
       that the re-entry price is real. A ruleset document that breaks the MUST is invalid.
-21. A subject with no score is unknown. No floor applies to an unknown subject (JEP-0008 rule 22).
+21. A subject with no score takes its class from rule 20a: `unknown`, unless its admission
+    makes it `aged` (rule 49) or `invited` (rule 24). No score floor applies to it, and an
+    `unknown` subject is a stranger (JEP-0008 rule 22).
 22. **`--anon` forecloses reputation.** A server MUST NOT report, score or retain standing for an
     `--anon` session key. It is a stranger for its whole session. An `--anon` key can neither
     invite nor be invited.

@@ -317,8 +317,9 @@ stage gate a subject "transitions" through.
 - Scores MUST NOT be pooled across a security level. A score moves to a different ruleset
   only through a [translation contract](#rulesets-and-translation-contracts) both parties
   agreed to.
-- A subject with no score under a ruleset is **unknown** for that ruleset, not low. What a
-  server does with unknown subjects is its own policy.
+- A subject with no score under a ruleset has no score, not a low one. Its class is
+  **unknown** for that ruleset unless its admission made it aged or invited (JEP-0009
+  rule 20a). What a server does with unknown subjects is its own policy.
 
 The reference nameserver computes a score as the weighted mean of the unexpired
 observations recorded for that subject and ruleset (at most 1024 are read). An observation
