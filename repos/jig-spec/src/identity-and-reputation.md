@@ -405,7 +405,7 @@ NOT link them.
 | --- | --- | --- | --- | --- |
 | **High-sec** | Several, in one ruleset group: they cross-register identities | DIDs registered across the group | Scales with reputation under the group's ruleset | Penalties and tribunal outcomes propagate across the group |
 | **Low-sec** | A local nameserver | DIDs, optionally aliased | Local defaults | Local penalties; few or no tribunals |
-| **Null-sec** | Optional | `--anon` allowed; identities may be unregistered and unprotected | Highest floor | Minimal; reputation is transient |
+| **Null-sec** | Optional | `--anon` allowed; identities may be unregistered and unprotected | Highest floor | No standing is read or written. Every action is heavily rate-limited and restricted, and a DID is ejected locally at the moment of a named offence (JEP-0008 rule 27a) |
 
 Everything shared is shared within one ruleset group. Two ruleset groups at the same
 security level are independent: reputation, penalties and tribunal outcomes do not cross

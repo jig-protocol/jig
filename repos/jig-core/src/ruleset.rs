@@ -1275,6 +1275,10 @@ mod tests {
         let n = RulesetDocument::from_payload(&payload("null-sec")).unwrap();
         assert_eq!(n.parameters.standing.max_idle_epochs, None);
         assert_eq!(n.parameters.standing.accrual_per_period, 0);
+        // Null-sec writes no standing: no event moves anyone, and nobody ages in.
+        assert!(n.events.values().all(|w| *w == 0));
+        assert_eq!(n.parameters.standing.admit_age_epochs, None);
+        assert_eq!(n.parameters.pools.aged_share, 0);
     }
 
     /// Rule 1: an unknown critical field is refused at any depth; an `x-` field is skipped, and

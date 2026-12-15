@@ -59,7 +59,7 @@ half-life in epochs, written as its per-epoch fraction in ppm.
 | `r` half-life (`lambda_pos`) | 90 epochs (7 672) | 180 epochs (3 843) | 60 epochs (11 486) | none (0) |
 | `s` half-life (`lambda_neg`) | 30 epochs (22 840) | 90 epochs (7 672) | 14 epochs (48 305) | 30 epochs (22 840) |
 | `minor` | 1 unit | 1 unit | 2 units | 1 unit |
-| `admit_age_epochs` (rule 49) | 7 | none | 3 | 7 |
+| `admit_age_epochs` (rule 49) | 7 | none | 3 | none |
 | `receipt_positions` | 4 096 | 1 024 | 4 096 | 4 096 |
 
 Pool shares (JEP-0008 rule 23, percentages; `f` does not read them):
@@ -68,21 +68,22 @@ Pool shares (JEP-0008 rule 23, percentages; `f` does not read them):
 | --- | --- | --- | --- | --- |
 | `stranger_share` | 20 | 10 | 30 | 50 |
 | `invited_share` | 10 | 10 | 15 | 0 |
-| `aged_share` (of the member pool) | 25 | 0: no aged-proof members | 25 | 100: no one is ever established |
+| `aged_share` (of the member pool) | 25 | 0: no aged-proof members | 25 | 0: everyone is a stranger |
 
 ## Event weights
 
-In units. `null-sec` weighs only offences that prove themselves.
+In units. `null-sec` weighs nothing: it reads and writes no standing, and answers offences by
+ejection instead (JEP-0008 rule 27a).
 
 | Code | `jig-reference` | `high-sec` | `community` | `null-sec` |
 | --- | --- | --- | --- | --- |
 | `good-standing-interval` | +1 | +1 | +1 | 0 |
 | `quota-breach` | −1 | −2 | −0.5 | 0 |
-| `invalid-proof` | −1 | −2 | −1 | −1 |
+| `invalid-proof` | −1 | −2 | −1 | 0 |
 | `spam-confirmed` | −10 | −20 | −5 | 0 |
-| `signed-contradiction` | −25 | −50 | −15 | −25 |
-| `standing-fraud` (rule 44) | −25 | −50 | −15 | −25 |
-| `verdict-applied` | the verdict's penalty | the verdict's penalty | the verdict's penalty | the verdict's penalty |
+| `signed-contradiction` | −25 | −50 | −15 | 0 |
+| `standing-fraud` (rule 44) | −25 | −50 | −15 | 0 |
+| `verdict-applied` | the verdict's penalty | the verdict's penalty | the verdict's penalty | 0: no tribunal |
 | `invite-redeemed` | 0 | 0 | 0 | 0 |
 | `useful-work` | — | `credit[kind]` | — | — |
 | `useful-work-fraud` | — | −5 | — | — |
@@ -108,6 +109,8 @@ policy (rule 50). Each ruleset declares this table so a subject sees it before i
 | established | member | falls to `1 / max_standing_discount` | member |
 
 `high-sec` has no membership by aged proof: only established subjects are members there.
+`null-sec` has no members at all: everyone is a stranger, so the server's per-DID rate limits,
+stranger pool and admission proof of work carry the whole load.
 
 ## What the traces show
 
@@ -137,9 +140,9 @@ rulesets. Two established peers report in the group rulesets.
   - `keeper` stops writing at epoch 61 and stays established on useful work alone.
   - `worker-only` does useful work from the start, and never gets state. Credit counts only for
     a subject established at `N − 1` (rule 40; JEP-0016 rules 8 and 31).
-- Under **`null-sec`**, nobody accrues and nobody is established. The `offender`'s invalid proofs
-  give it a negative score that decays. Every other subject stays unknown, and is a member only
-  by aged proof.
+- Under **`null-sec`**, every event weighs 0, so no subject ever has state: everyone stays
+  unknown and a stranger. The `offender` would be ejected by the server at the moment of each
+  offence (JEP-0008 rule 27a), which is outside `f` and these traces.
 
 ## Not in these vectors yet
 
@@ -165,5 +168,8 @@ they illustrate.
    little. That lets a new group bootstrap, at the cost of a farm of fresh reporters adding a
    quarter unit each, still under the accrual cap. The other rulesets weigh unknown reporters
    at 0.
-3. **`null-sec`'s design.** Standing there can only cost, never earn. Membership comes only from
-   aged admission proofs, and offences raise effort.
+3. **`null-sec`'s design** (DJ, 2026-12-15). It reads and writes no standing, treats every client
+   as zero-standing, and restricts every action heavily, so an operator can let anyone in.
+   Named misbehaviour is answered on the spot by local ejection (JEP-0008 rule 27a), since a
+   null-sec server is unlikely to use a nameserver. There are never any members, so the idle member
+   share is lent to strangers (JEP-0008 rule 23), and `stranger_share` matters little.
