@@ -309,6 +309,23 @@ Non-goals:
 27. **Decay remembers repeat offenders.** Points decay one per `decay_secs`. Each new offence
     inside the ruleset's `offence_window` doubles that key's `decay_secs`, up to
     `max_decay_secs`. A clean window resets it.
+27a. **Ejection at the moment of offence.** A server MAY eject a DID for a **named** offence it
+    observed itself, at once, with no nameserver, report or standing involved. This is how a
+    server that reads and writes no standing, such as one under the `null-sec` reference
+    ruleset (JEP-0009 rule 47a), answers misbehaviour.
+    - The offence is named by a code: an event code of the server's ruleset (JEP-0009 rule 9),
+      or an operator's `x-` code. The server keeps the code and its evidence (the offending
+      blocks or requests, by CID) with the ejection.
+    - An ejected DID is refused at gate 2 for `eject_secs` (operator setting; reference
+      3 600 s). Each further ejection of the same DID inside `offence_window` doubles it, up to
+      `max_eject_secs`, as rule 27 does for points. Its live sessions and subscriptions end.
+    - The refusal names the code, under the server's disclosure policy.
+    - An ejection is local. It is not standing, it is not reported, and no other server reads
+      it. A server in a ruleset group that also reports the offence does so as an ordinary
+      event (JEP-0009 rule 7).
+    - A holder can always come back under a new DID. That is accepted: the new DID pays
+      admission proof of work again and starts in the stranger pool, which is the re-entry
+      price (JEP-0009 rule 20d).
 28. **Standing** scales effort only within the ruleset's bounds:
     - `m_standing = 1` for unknown subjects, for `--anon` keys, and for anything below
       `established`;

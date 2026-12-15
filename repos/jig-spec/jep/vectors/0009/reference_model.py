@@ -143,14 +143,17 @@ RULESETS = {
                   "accrual_per_period": 0, "per_reporter_cap": 4 * U,
                   "per_reporter_neg_cap": 25 * U, "max_idle_epochs": None,
                   "unknown_reporter_weight": 0, "lambda_pos": 0,
-                  "lambda_neg": 22_840, "minor": 1 * U, "admit_age_epochs": 7,
+                  "lambda_neg": 22_840, "minor": 1 * U, "admit_age_epochs": None,
                   "receipt_positions": 4_096},
-        events={"good-standing-interval": 0, "quota-breach": 0, "invalid-proof": -1 * U,
-                "spam-confirmed": 0, "signed-contradiction": -25 * U, "verdict-applied": 0,
-                "invite-redeemed": 0, "standing-fraud": -25 * U},
+        # Null-sec reads and writes no standing (JEP-0009 rule 47a): every event weighs 0
+        # and everyone is a stranger. Misbehaviour is answered locally, at the moment it
+        # happens, by ejection (JEP-0008 rule 26a), never by standing.
+        events={"good-standing-interval": 0, "quota-breach": 0, "invalid-proof": 0,
+                "spam-confirmed": 0, "signed-contradiction": 0, "verdict-applied": 0,
+                "invite-redeemed": 0, "standing-fraud": 0},
         pow_=POW_REF,
-        pools={"stranger_share": 50, "invited_share": 0, "aged_share": 100},
-        consequences=consequences(None, True),
+        pools={"stranger_share": 50, "invited_share": 0, "aged_share": 0},
+        consequences=consequences(None, False),
         tribunal=None, useful_work=None,
         invites={"invites_per_window": 0, "invite_window_epochs": 30, "invite_start": 0},
         binding=[]),

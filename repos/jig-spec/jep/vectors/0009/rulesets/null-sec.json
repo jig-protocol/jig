@@ -16,16 +16,16 @@
       "band": "unknown",
       "effort": "m_standing = 1",
       "join": "guest",
-      "note": "member only by aged proof (rule 49)",
-      "pool": "member",
+      "note": "stranger",
+      "pool": "stranger",
       "score_ppm": null
     },
     {
       "band": "below-established",
       "effort": "m_standing = 1",
       "join": "guest",
-      "note": "member only by aged proof (rule 49)",
-      "pool": "member",
+      "note": "stranger",
+      "pool": "stranger",
       "score_ppm": [
         0,
         999998
@@ -48,12 +48,12 @@
   },
   "events": {
     "good-standing-interval": 0,
-    "invalid-proof": -1000000,
+    "invalid-proof": 0,
     "invite-redeemed": 0,
     "quota-breach": 0,
-    "signed-contradiction": -25000000,
+    "signed-contradiction": 0,
     "spam-confirmed": 0,
-    "standing-fraud": -25000000,
+    "standing-fraud": 0,
     "verdict-applied": 0
   },
   "id": "null-sec",
@@ -69,7 +69,7 @@
       "invites_per_window": 0
     },
     "pools": {
-      "aged_share": 100,
+      "aged_share": 0,
       "invited_share": 0,
       "stranger_share": 50
     },
@@ -84,7 +84,6 @@
     },
     "standing": {
       "accrual_per_period": 0,
-      "admit_age_epochs": 7,
       "established": 999999,
       "lambda_neg": 22840,
       "lambda_pos": 0,
