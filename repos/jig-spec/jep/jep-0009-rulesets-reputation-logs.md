@@ -27,8 +27,8 @@ Reputation is one number per subject per ruleset (D21). This JEP specifies:
 - **standing that compute cannot buy:** accrual gated by time, and budgeted invites whose inviter
   can be identified only after a human-confirmed verdict;
 - **transparency logs** at servers and nameservers, witnessed within a ruleset group;
-- **zones:** a ruleset group whose servers and nameservers share standing under one data
-  contract, for mutual defence (rule 47a);
+- **group-wide standing:** within a ruleset group, one DID is one subject on every member
+  server (rule 47a);
 - how a new group's first standing is **seeded** (rule 22a);
 - when reputation becomes a protocol input (OP-10).
 
@@ -567,21 +567,23 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
       leaves.
 
     State leaves show the distribution of standing under `H`, never who holds which.
-47a. **Zones.** A **zone** is a ruleset group whose servers and nameservers share standing under
-    one data contract, for mutual defence. Within a zone, rule 47's scope is relaxed: one DID is
-    one subject across the zone, and the zone's members may find its state leaf.
+47a. **Group-wide scope.** A ruleset group's servers and nameservers share standing under their
+    data contract, for mutual defence. Within a group, rule 47's scope is relaxed: one DID is one
+    subject across the group, and the group's members may find its state leaf.
     - The group's nameservers draw one `key_salt` per subject for the whole group, and give it,
       under the data contract, to every member, as rule 32's salts.
     - A carried standing credential (the subject's own proof of its class, signed by the
       group's nameservers) names the DID, so every server it is shown to links it. That is
       intended.
-    - Nothing outside the zone can find a DID's state leaf without the salt, and nothing in a
-      zone ties a DID to a person (rule 28).
+    - Nothing outside the group can find a DID's state leaf without the salt, and nothing in a
+      group ties a DID to a person (rule 28).
 
-    How much a zone's standing is worth is a property of the zone: the number and independence
-    of its parties, its witnesses and its ruleset. The `high-sec`, `low-sec` and `null-sec`
-    descriptors describe that strength. How they are computed is not yet specified.
-47b. **Farm detection.** A zone's nameservers SHOULD look for farms in the graph they already
+    A group is its data contract and nothing more: the protocol has no zone object, token or
+    security label. Groups MAY give themselves a shared name for people to read, and no rule
+    reads it. How much a group's standing is worth (its parties, their independence, its
+    witnesses, its ruleset) is for each server and client to judge.
+
+47b. **Farm detection.** A group's nameservers SHOULD look for farms in the graph they already
     hold: which reporters' events and which counterparties' activity made which
     subjects established. A cluster of subjects whose standing comes almost wholly from one
     another, or from one reporter, is flagged, by SybilRank-style analysis or similar.
@@ -589,16 +591,23 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
       of the log (rule 37).
     - The analysis runs on reporters and contribution counts, never on the invite graph, which
       nobody holds (rule 25).
-    - Each zone publishes, per reporter, how many subjects its reports helped establish, so a
-      farm server is visible to everyone who trusts the zone. A farm can still mislead the zones
-      that trust it, but only them, and in the open.
+    - Each group publishes, per reporter, how many subjects its reports helped establish, so a
+      farm server is visible to everyone who trusts the group. A farm can still mislead the
+      groups that trust it, but only them, and in the open.
 48. **Sybil cost stays an input.** `f` MUST NOT let a subject gain standing from evidence it can
     manufacture cheaply. Under `jig-beta-v1`:
     - accrual is capped per epoch (rule 17);
     - only reporters other than the subject count (rule 17);
     - a reporter's weight comes from its own standing at `N − 1` (rule 40), so a farm of fresh
       reporters weighs `unknown_reporter_weight` (reference: 0);
-    - membership by aged proof (rule 49) costs proof of work once, and then time.
+    - membership by aged proof (rule 49) costs proof of work once, and then time;
+    - **earnings follow witnesses.** Activity is only as good as who saw it. A ruleset's maths
+      SHOULD scale the positive evidence a subject earns from verifiable activity by the standing
+      of its **witnesses** (the reporters that verified it, and the subjects on other servers
+      that acted on it), gate it on their number, or both. A subject with fewer than
+      `min_witnesses` distinct established witnesses in an epoch SHOULD accrue at most a
+      fraction of `accrual_per_period`, so trust starts slowly until diverse, verified witnesses
+      vouch for it by their actions. Activity among unknown DIDs alone earns nothing.
 
     A ruleset that uses linked vouching (rule 27) MUST weight it by the vouching graph:
     - a vouch counts only after the voucher has been established for `vouch_min_epochs`;
@@ -687,7 +696,7 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
   of them sets its epoch time, so one late witness can delay an epoch's close (rule 36). That only
   slows accrual. It cannot speed it.
 - **Seeds are the founders' word** (rule 22a). They are bounded by `max_seeds`, by decay, and by
-  the independence rule, and they bind only those who trust the zone.
+  the independence rule, and they bind only those who trust the group.
 - **Shallow penalties.** A holder can always ablate a penalised key, so a penalty costs at most
   the standing it sheds plus the re-entry price (rule 20d). Against a key that earned nothing,
   the re-entry price is the only deterrent, and it is only as high as the ruleset keeps
@@ -698,7 +707,7 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
 **Privacy:**
 
 - The PV-03 carve-out is exactly one: the inviter tag, which opens only under rule 26.
-- No ruleset ties a DID to a person (rule 28). Within a zone, one DID is one subject on every
+- No ruleset ties a DID to a person (rule 28). Within a group, one DID is one subject on every
   server (rule 47a); outside it, standing stays per server and unpublished (rule 47).
 - Reports never link subjects.
 - Logs carry subject commitments, not user DIDs.
