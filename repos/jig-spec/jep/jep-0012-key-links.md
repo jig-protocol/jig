@@ -58,7 +58,7 @@ The payload is a map in RFC 8949 section 4.2 deterministic CBOR, with text keys:
 | `domain` | text | `jig-key-link-v1` |
 | `old` | text | The DID being left, `did:jig:z…` |
 | `new` | text | The DID taking over, `did:jig:z…`. MUST differ from `old` |
-| `audience` | map | One of the four forms below |
+| `audience` | map | One of the five forms below |
 | `issued_at` | integer | When it was signed, in Unix seconds |
 
 `audience` is a map with a text `kind` and the keys that kind takes, and no others:
@@ -69,6 +69,7 @@ The payload is a map in RFC 8949 section 4.2 deterministic CBOR, with text keys:
 | `alias` | `ns_did`: text, a `did:jig`. `alias`: text, the full name `local@suffix` in its canonical lowercase spelling (JEP-0004) | One alias at one nameserver |
 | `contact` | `did`: text, a `did:jig` | One contact |
 | `public` | none | Anyone. In practice, a server's own key change |
+| `ruleset` | `ruleset`: bytes, a ruleset hash (JEP-0009 rule 3) | The parties that compute standing under that ruleset. Moves standing under it (JEP-0009 rule 38a), and nothing else |
 
 The field names and the `domain` entry follow the signed objects of JEP-0004.
 
@@ -99,7 +100,7 @@ A verifier MUST refuse a link unless all of these hold:
    lowercase spelling, the one the key encodes to; `old` ≠ `new`. A key spelled another way
    would decode to the same key but compare unequal, so a fork or an audience match could
    be missed.
-4. `audience.kind` is one of the four above. A `channel_id` is a canonical CIDv1 in its
+4. `audience.kind` is one of the five above. A `channel_id` is a canonical CIDv1 in its
    canonical binary encoding; an `alias` is a full name in its canonical spelling.
 5. Re-encoding the decoded fields gives exactly the payload bytes. This refuses unknown
    keys and any non-canonical encoding.

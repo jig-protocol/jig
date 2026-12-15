@@ -204,13 +204,15 @@ Non-goals:
     - The handshake's `reputation` field (JEP-0002) carries the server's own authoritative
       standing under its declared ruleset, with the log checkpoint it was read from.
 20a. **Standing classes.** `f` outputs one class per subject beside its score:
-    - `unknown`: no state in `R` (rule 21);
     - `penalised`: a negative score, or a `pinned` penalty whose term has not ended;
+    - `established`: rule 41, or a seed's term (rule 22a);
     - `invited`: admitted on an invite (rule 24) and not yet established;
-    - `aged`: a member by aged proof (rule 49);
-    - `established`: rule 41.
+    - `aged`: a member by aged proof (rule 49), which needs no evidence;
+    - `unknown`: none of the above (rule 21).
 
-    The classes are checked in this order, and the first that holds is the class. A gate reads
+    The classes are checked in this order, and the first that holds is the class. A subject
+    with no state in `R` is `unknown`, except that a subject whose only state is `admitted`
+    (rule 39) can be `aged`. A gate reads
     the class alone, so a server learns no finer number about anyone who crosses it, and a client
     can tell its holder in plain words where it stands.
 20b. **Rates.** The `consequences` table gives each class a `rate`, in parts per million of the
@@ -243,12 +245,14 @@ Non-goals:
       invite. A later seed needs a threshold amendment to the contract (rule 13);
     - each seed is logged as a `seed` leaf `{v, ruleset: H, subject_commit, amount}` (rule 32),
       so the number of seeds, and when they were made, is public within the group's log;
-    - `f` adds `amount` (at most `seed_start`) to the subject's `r`, and treats the subject as
-      established, whatever its age, for `seed_epochs` epochs from the seed's epoch;
-    - **seeds decay.** `f` keeps seeded evidence apart from earned evidence and decays it by
-      `lambda_seed` per epoch, which is never slower than `lambda_pos` and which a ruleset sets
-      so that a seed is gone within months. Earned evidence never refills it. A seeded subject's
-      long-run standing is what its own activity earns;
+    - in the seed's epoch `N`, at rule 40's step 4, `f` adds `amount` (at most `seed_start`) to
+      the subject's `seeded`, never to `r`, and sets `seed_until = N + seed_epochs` (rule 39).
+      While the current epoch is below `seed_until`, the subject is established whatever its
+      age or score;
+    - **seeds decay.** `f` decays `seeded` by `lambda_seed` per epoch, rounding the decrement
+      up, so a seed always reaches zero. `lambda_seed` is above zero, never slower than
+      `lambda_pos`, and set so that a seed is gone within months. Earned evidence never refills
+      it. A seeded subject's long-run standing is what its own activity earns;
     - **seeds are independent.** Seeds come from at least `min_seed_parties` founding parties
       that are not under one operator, and no party signs more than `max_seeds_per_party` of
       them, so no one team's blind spots become the group's;
@@ -406,23 +410,34 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
     - `fraud-proof` (rule 44);
     - `seed` (rule 22a);
     - `key-link` (JEP-0012), as rule 38a says.
-38a. **Key links carry state.** When a `key-link` leaf from `old` to `new` is in the epoch log, and
-    both subjects' `ack`s for `H` are in it before the link:
-    - `f` moves `old`'s whole state (`r`, `s`, `pinned`, `first_epoch` and `last_epoch`) to `new`,
-      adding it to any state `new` already has, and closes `old`. A later leaf about `old` is
-      applied to `new`;
-    - a **fork** (two links with the same `old` and different `new`, JEP-0012) moves no positive
-      evidence. `old`'s `s` and `pinned` are added to every `new` the fork names, so a stolen key
+38a. **Key links carry state.** A `key-link` leaf from `old` to `new` counts only when its
+    audience (JEP-0012) is `ruleset` naming `H`, or `public`, and both subjects' `ack`s for `H` are
+    in the epoch log before it. A link for a channel, an alias or a contact moves no standing.
+    - **Rotation, not a merge.** `f` gives `new` `old`'s positive state (`r`, `seeded`,
+      `seed_until`, `first_epoch`, `admitted`), and drops any positive evidence `new` earned on
+      its own, so no two DIDs' earnings are ever summed (rule 18). Negative state (`s` and
+      `pinned`) is added to `new`'s.
+    - `f` then closes `old`: its state becomes a **tombstone** `{links: [new], s, pinned}`, the
+      negative state it had at the link, kept in `R` and in its state leaf. A later leaf about
+      `old` is applied to the `new` its tombstone names.
+    - **A fork** is a second link from a closed `old` to a different `new`, in any later epoch
+      (JEP-0012). `f` reads the tombstone: every `new` it names, and the second, loses all
+      positive state (`r`, `seeded` and `seed_until` go to zero), and the second also receives
+      the tombstone's `s` and `pinned`. The second `new` is added to `links`. So a stolen key
       cannot be split to duplicate standing or shed a penalty;
     - a link is posted to a group's log only by its holder. Posting it discloses to the group
       that the two DIDs have one holder, which rule 8 forbids anyone else to state.
 
     A link is the only way standing moves between DIDs. Without one, a new DID is `unknown`.
 39. **State.** For each subject, `R` holds
-    `{r, s, seeded, first_epoch, last_epoch, pinned: [{amount, until_epoch}], applied}`:
+    `{r, s, seeded, seed_until, admitted, first_epoch, last_epoch, pinned: [{amount, until_epoch}],
+    applied, tombstone}`:
     - `r` and `s` are the fixed-point evidence of rule 40;
     - `seeded` is seeded evidence (rule 22a), kept apart from `r` and added to it wherever the
-      score is computed;
+      score is computed, and `seed_until` the epoch at which the seed's term ends (0 if none);
+    - `admitted` is the epoch of the subject's `admit-proof` leaf (rule 49), counted from its
+      `ack` if that came later. It is not evidence: it moves no score and starts no age;
+    - `tombstone` is set only for a DID closed by a key link (rule 38a);
     - `first_epoch` is the first epoch in which `f` added evidence about the subject, and
       `last_epoch` the latest. A report that weighs nothing, such as one from an unknown reporter
       weighted 0, adds no evidence, creates no state and starts no clock;
@@ -430,7 +445,7 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
     - `applied` is a hash chain over the positions of the leaves `f` applied to the subject,
       continued from the previous epoch's `applied`.
 
-    A subject with no state in `R` is unknown (rule 21).
+    A subject with no state in `R`, or whose only state is `admitted`, has no score (rule 21).
 40. **Arithmetic (`jig-beta-v1`).**
     - Evidence and weights are integers in **micro-units**: one unit of evidence is 1 000 000.
     - Fractions (`λ_pos`, `λ_neg`, reporter weights, `credit_cap_per_period`) are integers in
@@ -438,7 +453,7 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
     - All arithmetic is exact integer arithmetic in signed 128-bit. Division rounds towards
       negative infinity. No floating point is used anywhere.
     - For each subject in each epoch, in this order:
-      1. **Decay:** `r ← r − ⌊r · λ_pos / 10⁶⌋`, `seeded ← seeded − ⌊seeded · λ_seed / 10⁶⌋`,
+      1. **Decay:** `r ← r − ⌊r · λ_pos / 10⁶⌋`, `seeded ← seeded − ⌈seeded · λ_seed / 10⁶⌉`,
          and `s ← s − ⌊s · λ_neg / 10⁶⌋`. Pinned amounts do
          not decay, and leave `pinned` for `s` at `until_epoch`.
       2. **Per reporter:** sum each reporter's `weight(code) × count` for the subject. Cap the
@@ -478,7 +493,8 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
 
     - `log` is the epoch log's closing checkpoint for `N`.
     - `standing_root` is the RFC 6962 Merkle root over one **state leaf** per subject,
-      `{standing_key, r, s, seeded, first_epoch, last_epoch, pinned, applied}`, sorted by
+      `{standing_key, r, s, seeded, seed_until, admitted, first_epoch, last_epoch, pinned, applied,
+      tombstone}`, sorted by
       `standing_key` (rule 47).
     - `prev` is the CID of the signer's checkpoint for `N − 1`.
 
@@ -636,7 +652,8 @@ binds R3 (rules 7–22) as well: R3's nameservers and R2.4's single server compu
     - a vouchee's losses propagate to its vouchers (rule 27).
 49. **Membership by aged proof.** Under a ruleset that sets `admit_age_epochs`, a subject is a
     member at `N` (JEP-0008 rule 21) when:
-    - its `admit-proof` leaf is in the epoch log at least `admit_age_epochs` epochs before `N`.
+    - its `admitted` epoch (rule 39), set from its `admit-proof` leaf, is at least
+      `admit_age_epochs` epochs before `N`.
       A proof logged before the subject's `ack` counts from the `ack`'s epoch (rule 38); and
     - its score is not negative, or it has none.
 

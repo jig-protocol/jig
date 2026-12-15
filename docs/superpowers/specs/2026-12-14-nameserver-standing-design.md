@@ -153,6 +153,14 @@ that wants to **contribute** standing, and too heavy for a hobby server that onl
 - A server checks the threshold signature against the group's nameserver keys, which it already
   holds with the ruleset document. It makes no network call, keeps no state per subject and runs
   no nameserver. Verification costs a few signature checks.
+- **Expiry without a clock in `f`.** Each credential carries the closing checkpoint of its epoch
+  `N`, with its cosignatures (rule 36). The server keeps one number per group: the highest epoch
+  it has seen in any credential or checkpoint from that group, which only goes up. It refuses a
+  credential whose `expires_epoch` is below that number. So an old credential stops working as
+  soon as the server sees any newer one, from anybody. A quiet server could still accept a stale
+  credential, so it also refuses one whose checkpoint's epoch time is more than
+  `credential_epochs × epoch_secs` behind its own clock. That uses wall-clock time, so it stays
+  local admission policy, and `f` still never reads a clock.
 - The credential names the DID and its class, never the score. Showing the same DID to several
   servers links it across them, which is fine (decision 8). Nothing in it says who holds the DID.
 - Inside a group, rule 47a makes one DID one subject on every server: the group's nameservers
@@ -245,12 +253,12 @@ later one waits for the earlier one to merge.
 | **S3** | Teeth: class-based per-DID rate multiplier and privilege gates, read from `consequences`; ruleset validity checks (no-profit ablation) | `jig-core/src/ruleset.rs`, `jig-server/src/auth/state.rs`, `jig-config` | S0 merged. Works on seeded records first, so it does not wait for S1 |
 | **S4** | R2.4 local standing, with `seed` leaves: the server logs its own events (`good-standing-interval`, `quota-breach` from rate-limit refusals, `invalid-proof`), runs `f`, and serves it through `ReputationSource` in place of `local_member_age_secs` | `jig-server/src/auth/standing.rs` (new), `jig-pipeline/src/persist.rs` | S1, S2 |
 | **S5** | R3 at one nameserver: continual report intake with priority (rules 7–10, 3.4), checks on verifiable events, `f` over reports, signed net changes. Not authoritative until a threshold exists, so no server applies it yet | `jig-nameserver` | S1 |
-| **S6** | Carried standing credentials: issue at the nameserver, present in the handshake, verify at the server | `jig-nameserver`, `jig-pipeline/src/handshake.rs`, `jig-server/src/auth/` | S3, S5 |
+| **S6** | Carried standing credentials: issue at the nameserver, present in the handshake, verify at the server, with the expiry check in 3.3 | `jig-nameserver`, `jig-pipeline/src/handshake.rs`, `jig-server/src/auth/` | S3, S5, S8 (threshold signatures and witnessed checkpoints) |
 | **S7** | Key links in `f` (rule 38a) | `jig-core/src/standing.rs` | S1 |
 | **S8** | R4: C2SP tlog, witnessing, epoch close on cosigned time; thresholds across a group | `jig-nameserver`, `jig-server` | S5 |
 
-S1, S2 and S3 can run in parallel at once. S4 and S5 follow. S6 is the first slice a tiny server
-feels.
+S1, S2 and S3 can run in parallel at once. S4 and S5 follow. S6, after S8, is the first slice a tiny
+server feels.
 
 **What 0.3 needs.** JEP-0013 makes free identities a 0.3 property, so 0.3 needs at least S1–S4:
 teeth driven by locally earned standing. Group standing (S5, S6, S8) can follow in 0.3.x without
