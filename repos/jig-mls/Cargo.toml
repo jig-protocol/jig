@@ -13,11 +13,11 @@ jig-core = { workspace = true }
 # validation and the client's group operations cannot disagree about
 # configuration — a wire-format or ciphersuite mismatch between them would
 # present as "every commit is refused" with nothing pointing at the cause.
-openmls = "0.9.1"
-openmls_traits = "0.6"
-openmls_rust_crypto = "0.6"
-openmls_basic_credential = "0.6"
-openmls_memory_storage = "0.6"
+openmls = "0.10.0"
+openmls_traits = "0.7"
+openmls_rust_crypto = "0.7"
+openmls_basic_credential = "0.7"
+openmls_memory_storage = "0.7"
 thiserror = { workspace = true }
 
 [features]
